@@ -1,8 +1,10 @@
 import {afterEach, beforeEach, expect, test} from 'bun:test'
 import {usersTable} from '@infra/db/schema.js'
 import type {Chat, Subscription} from '@infra/db/types.js'
+import {TIP_IN_PRIVATE_HINT_SHOWN_EVENT} from '@modules/tipping/telegram/private-tip-hint.js'
 import {parameterizedRoutes, staticCallback} from '@telegram/callback-data.js'
 import {DM_UNRECOGNIZED_TEXT_EVENT} from '@telegram/handlers/unrecognized-private-message.js'
+import {translate} from '@telegram/i18n/i18n.js'
 import {expectNoErrors} from '../asserts.js'
 import {CHAT_CHANNEL, CHAT_GROUP, USER_A} from '../fixtures/ids.js'
 import {seedChat, seedSubscription, seedUser} from '../fixtures/seed.js'
@@ -770,14 +772,86 @@ for (const [type, chat] of [
   })
 }
 
-test('/tip in a private chat does not reach the group tipping handler', async () => {
-  await expectDelta(e2e, () => e2e.send(privateCommand('/tip 21')), {
-    ...FIRST_TOUCH,
-    telegram: [
-      {method: 'sendMessage', to: USER_A, text: /This is a Lightning wallet/},
-      {method: 'sendRichMessage', to: USER_A, text: /Wallet/},
-    ],
+for (const language of ['en', 'ru'] as const) {
+  for (const command of [
+    '/tip',
+    '/tip 21',
+    '/tip@zap_gram_bot',
+    '/tip@ZAP_GRAM_BOT 21 @recipient',
+    '/tip @recipient',
+    '/tip 21 @recipient',
+    '/tip twenty',
+  ]) {
+    test(`${command} in private shows the ${language} hint without reaching group tipping`, async () => {
+      const events = recordPosthog(e2e)
+      await expectDelta(
+        e2e,
+        () => e2e.send(privateCommand(command, {from: {language_code: language}})),
+        {
+          ...FIRST_TOUCH,
+          telegram: [
+            {method: 'deleteMessage', to: USER_A},
+            {method: 'sendMessage', to: USER_A},
+          ],
+        },
+      )
+      const hint = e2e.tg.last('sendMessage')
+      expect(hint?.text).toBe(translate('dm-tip-hint', language))
+      expect(hint?.reply_markup).toEqual({
+        inline_keyboard: [
+          [
+            {
+              text: translate('button.add-to-group', language),
+              url: 'https://t.me/zap_gram_bot?startgroup=true',
+            },
+          ],
+          [{text: translate('button.back', language), callback_data: staticCallback.wallet}],
+        ],
+      })
+      expect(
+        capturesOf(events, TIP_IN_PRIVATE_HINT_SHOWN_EVENT).map(item => item.properties),
+      ).toEqual([{}])
+      expect(capturesOf(events, DM_UNRECOGNIZED_TEXT_EVENT)).toEqual([])
+      expect((await e2e.db.select().from(usersTable))[0]?.lastMenuMessageId).toBeDefined()
+      expectNoErrors(e2e.logs)
+    })
+  }
+}
+
+for (const text of ['/tip@other_bot', '@zap_gram_bot', '/tipping']) {
+  test(`${text} in private stays on the unrecognized fallback`, async () => {
+    const events = recordPosthog(e2e)
+    await expectDelta(e2e, () => e2e.send(privateText(text)), {
+      ...FIRST_TOUCH,
+      telegram: [
+        {method: 'sendMessage', to: USER_A, text: /This is a Lightning wallet/},
+        {method: 'deleteMessage', to: USER_A},
+        {method: 'sendRichMessage', to: USER_A, text: /Wallet/},
+      ],
+    })
+    expect(capturesOf(events, TIP_IN_PRIVATE_HINT_SHOWN_EVENT)).toEqual([])
+    expectNoErrors(e2e.logs)
   })
+}
+
+test('the private tip hint replaces the wallet and Back repaints that same living menu', async () => {
+  await e2e.send(privateCommand('/wallet'))
+  const walletId = (await e2e.db.select().from(usersTable))[0]?.lastMenuMessageId
+  await expectDelta(e2e, () => e2e.send(privateCommand('/tip')), {
+    telegram: ['deleteMessage', 'sendMessage', 'deleteMessage'],
+  })
+  expect(e2e.tg.last('deleteMessage')?.message_id).toBe(walletId)
+  const hintId = (await e2e.db.select().from(usersTable))[0]?.lastMenuMessageId
+  if (!hintId) throw new Error('Expected the hint to be the living menu')
+  expect(hintId).not.toBe(walletId)
+  await expectDelta(
+    e2e,
+    () => e2e.send(privateCallback(staticCallback.wallet, {messageId: hintId})),
+    {
+      telegram: [{method: 'editMessageText', to: USER_A, text: /Wallet/}],
+    },
+  )
+  expect((await e2e.db.select().from(usersTable))[0]?.lastMenuMessageId).toBe(hintId)
   expectNoErrors(e2e.logs)
 })
 
