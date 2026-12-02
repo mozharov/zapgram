@@ -273,6 +273,8 @@ help = <img src="https://zapgram.mozharov.me/assets/bot-description-en.png"/>
     <hr/>
     <footer>Open source: <a href="https://github.com/v-mozharov/zapgram">GitHub</a> · Support: @vmozharov · Suggest a feature from the main menu</footer>
 
+dm-tip-hint = Send tips in a group: reply to a message with /tip or /tip 21. Add the bot to a group to get started.
+
 dm-unrecognized = <b>⚡️ This is a Lightning wallet.</b>
     To receive sats, press <b>Receive</b> and enter an amount.
 dm-unrecognized-onchain = <b>⚡️ This is a Lightning wallet.</b>

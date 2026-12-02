@@ -273,6 +273,8 @@ help = <img src="https://zapgram.mozharov.me/assets/bot-description-ru.png"/>
     <hr/>
     <footer>Открытый код: <a href="https://github.com/v-mozharov/zapgram">GitHub</a> · Поддержка: @vmozharov · Предложить идею в главном меню</footer>
 
+dm-tip-hint = Чаевые дарят в группе: ответь на сообщение командой /tip или /tip 21. Добавь бота в группу, чтобы начать.
+
 dm-unrecognized = <b>⚡️ Это Lightning-кошелёк.</b>
     Чтобы получить сатоши, нажми <b>Получить</b> и введи сумму.
 dm-unrecognized-onchain = <b>⚡️ Это Lightning-кошелёк.</b>
