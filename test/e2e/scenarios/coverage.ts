@@ -42,6 +42,14 @@ export const scenarioCoverage = {
     jobs: [],
     errors: [],
   },
+  'chat-member': {
+    routes: [],
+    commands: ['/wallet'],
+    updates: ['chat_member', 'chat_join_request', 'my_chat_member', 'message'],
+    writes: ['users.insert', 'users.update', 'chats.insert', 'subscriptions.insert'],
+    jobs: [],
+    errors: [],
+  },
   errors: {
     routes: ['pay-subscription', 'subscription', 'pay-lightning'],
     commands: ['/wallet'],
@@ -85,7 +93,6 @@ export const scenarioCoverage = {
       'edited_channel_post',
       'poll',
       'poll_answer',
-      'chat_member',
       'inline_query',
       'chosen_inline_result',
       'shipping_query',

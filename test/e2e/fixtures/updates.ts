@@ -241,6 +241,70 @@ export function chatJoinRequest(
   })
 }
 
+type MemberState = 'left' | 'kicked' | 'member' | 'administrator' | 'restricted' | 'muted'
+
+type ChatMemberOptions = CommonOptions & {
+  /** Who performed the action (the update's `from`). Defaults to the bot. */
+  actor?: FromOverrides
+  /** Whose membership changed. Defaults to USER_A. */
+  user?: FromOverrides
+  old?: MemberState
+  next?: MemberState
+  viaJoinRequest?: boolean
+  inviteLink?: {name?: string; creatorId: number; url?: string}
+}
+
+/** `chat_member`: someone's status in a chat changed (opt-in via `allowed_updates`). */
+export function chatMember(
+  chatType: 'supergroup' | 'channel',
+  opts: ChatMemberOptions = {},
+): TestUpdate {
+  const meta = nextMeta(opts)
+  const user = privateUser(opts.user)
+  const actor = opts.actor ? privateUser(opts.actor) : botUser
+  const invite = opts.inviteLink
+  return asUpdate({
+    update_id: meta.updateId,
+    reqId: meta.reqId,
+    chat_member: {
+      date: now(),
+      from: actor,
+      chat: groupChat(chatType, opts.chat),
+      old_chat_member: memberState(opts.old ?? 'left', user),
+      new_chat_member: memberState(opts.next ?? 'member', user),
+      ...(opts.viaJoinRequest ? {via_join_request: true} : {}),
+      ...(invite
+        ? {
+            invite_link: {
+              invite_link: invite.url ?? 'https://t.me/+secretInviteHash',
+              creator: privateUser({id: invite.creatorId, first_name: 'Link Creator'}),
+              creates_join_request: false,
+              is_primary: false,
+              is_revoked: false,
+              ...(invite.name ? {name: invite.name} : {}),
+            },
+          }
+        : {}),
+    },
+  })
+}
+
+function memberState(state: MemberState, user: User): Record<string, unknown> {
+  if (state === 'kicked') return {status: 'kicked', user, until_date: 0}
+  if (state === 'administrator') return {...member('administrator'), user}
+  // `muted` is restricted but still inside the chat; `restricted` has already left it.
+  if (state === 'restricted' || state === 'muted') {
+    return {
+      status: 'restricted',
+      user,
+      is_member: state === 'muted',
+      can_send_messages: false,
+      until_date: 0,
+    }
+  }
+  return {status: state, user}
+}
+
 /** Update types the bot registers no handler for. */
 export const unhandledUpdateTypes = [
   'edited_message',
@@ -248,7 +312,6 @@ export const unhandledUpdateTypes = [
   'edited_channel_post',
   'poll',
   'poll_answer',
-  'chat_member',
   'inline_query',
   'chosen_inline_result',
   'shipping_query',
@@ -315,14 +378,6 @@ function unhandledPayload(
       }
     case 'poll_answer':
       return {poll_id: `poll-${messageId}`, user: from, option_ids: [0]}
-    case 'chat_member':
-      return {
-        chat: groupChat('supergroup'),
-        from,
-        date: editedAt,
-        old_chat_member: {status: 'left', user: from},
-        new_chat_member: {status: 'member', user: from},
-      }
     case 'inline_query':
       return {id: `inline-${messageId}`, from, query: '21', offset: '', chat_type: 'private'}
     case 'chosen_inline_result':
