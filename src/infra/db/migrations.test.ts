@@ -37,12 +37,33 @@ test('0031 conservatively treats legacy fees as attempted and preserves their in
       const sql = statement.trim()
       if (sql) sqlite.exec(sql)
     }
-    expect(sqlite.query('SELECT * FROM dm_transfers').get()).toEqual({
-      ...before,
+    // bun:sqlite 1.3 may cache `SELECT *` prepared before the ALTER and hide new columns.
+    const columns = sqlite.query('PRAGMA table_info(dm_transfers)').all() as {
+      name: string
+      dflt_value: string | null
+    }[]
+    expect(columns.map(column => column.name)).toContain('fee_amount_sats')
+    expect(columns.map(column => column.name)).toContain('fee_pay_attempted')
+    expect(columns.map(column => column.name)).toContain('fee_pay_attempts')
+    expect(columns.map(column => column.name)).toContain('fee_pay_claim_expires_at')
+    expect(columns.find(column => column.name === 'fee_pay_attempted')?.dflt_value).toBe('true')
+    expect(columns.find(column => column.name === 'fee_pay_attempts')?.dflt_value).toBe('1')
+    expect(
+      sqlite
+        .query(
+          `SELECT fee_amount_sats, fee_pay_attempted, fee_pay_attempts, fee_pay_claim_expires_at,
+            fee_hash, fee_bolt11, notice_sent, sender_notified FROM dm_transfers`,
+        )
+        .get(),
+    ).toEqual({
       fee_amount_sats: null,
       fee_pay_attempted: 1,
       fee_pay_attempts: 1,
       fee_pay_claim_expires_at: null,
+      fee_hash: before.fee_hash,
+      fee_bolt11: before.fee_bolt11,
+      notice_sent: before.notice_sent,
+      sender_notified: before.sender_notified,
     })
     const previous = JSON.parse(read('meta/0030_snapshot.json'))
     const current = JSON.parse(read('meta/0031_snapshot.json'))
