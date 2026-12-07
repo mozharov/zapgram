@@ -23,6 +23,7 @@ const coverageEntries: readonly ScenarioCoverage[] = Object.values(scenarioCover
 
 const handledUpdateTypes = [
   'my_chat_member',
+  'chat_member',
   ':new_chat_title',
   'chat_join_request',
   'callback_query',

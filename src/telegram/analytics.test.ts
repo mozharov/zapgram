@@ -90,6 +90,24 @@ describe('isBotRelevantUpdate', () => {
     ).toBe(true)
   })
 
+  test('keeps chat_member out of the generic per-update event, whoever the actor is', () => {
+    // That event stamps the actor's name and username on a person profile. `chat_member_joined`
+    // is captured by its own handler with ids only, so the generic one must stay off.
+    const chatMember = {
+      chat: {id: -100, type: 'supergroup', title: 'G'},
+      old_chat_member: {status: 'left'},
+      new_chat_member: {status: 'member'},
+    }
+    for (const from of [
+      {id: 1, is_bot: true, first_name: 'ZapGram'},
+      {id: 7, is_bot: false, first_name: 'Admin', username: 'chat_admin'},
+    ]) {
+      expect(
+        isBotRelevantUpdate(ctx({from, chat: chatMember.chat, chatMember: {...chatMember, from}})),
+      ).toBe(false)
+    }
+  })
+
   test('ignores group commands the bot does not handle', () => {
     // Private-only bot commands that privacy mode still delivers in groups.
     expect(

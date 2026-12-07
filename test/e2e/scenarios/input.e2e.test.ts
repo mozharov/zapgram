@@ -73,7 +73,7 @@ for (const type of unhandledUpdateTypes) {
 
 test('the ignored update types are the ones Telegram can deliver to this bot', () => {
   const covered: UnhandledUpdateType[] = [...unhandledUpdateTypes]
-  expect(covered).toHaveLength(11)
+  expect(covered).toHaveLength(10)
   expect(new Set(covered).size).toBe(covered.length)
 })
 
