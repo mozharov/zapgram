@@ -2,6 +2,7 @@ import {describe, expect, mock, test} from 'bun:test'
 import {InsufficientFundsError} from '@core/errors/insufficient-funds.js'
 import {InvoiceAlreadyPaidError} from '@core/errors/invoice-already-paid.js'
 import {PaymentPendingError} from '@core/errors/payment-pending.js'
+import {SendPausedError} from '@core/errors/send-paused.js'
 import type {Chat, Subscription, SubscriptionPayment} from '@infra/db/types.js'
 import {createRenewalService, type RenewalServiceDeps} from './renewal.service.js'
 
@@ -111,6 +112,23 @@ function makeDeps(overrides: Partial<RenewalServiceDeps> = {}) {
 }
 
 describe('attemptAutoRenewal', () => {
+  test('a balance pause logs without a stack and retains the NWC fallback', async () => {
+    const log = silentLog()
+    const {service, payNwc, completePayment} = makeDeps({
+      log: log as never,
+      getUserWallet: async () => ({
+        payInvoice: async () => {
+          throw new SendPausedError()
+        },
+      }),
+    })
+    expect(await service.attemptAutoRenewal(subscription(), chat())).toEqual({status: 'renewed'})
+    expect(payNwc).toHaveBeenCalledTimes(1)
+    expect(completePayment).toHaveBeenCalledTimes(1)
+    expect(log.error).not.toHaveBeenCalled()
+    expect(log.info).toHaveBeenCalledWith({subscriptionId: 1}, 'Auto-renew balance payment paused')
+  })
+
   test('charges internal balance and does not touch NWC', async () => {
     const {service, payBalance, payNwc, completePayment, getUserNwcUrl} = makeDeps()
     const result = await service.attemptAutoRenewal(subscription(), chat())

@@ -115,8 +115,8 @@ class MasterWallet extends LNBitsAPI {
    * LNbits 1.5.6, 1.7.0, and 1.7.1 share this handler. It authenticates with an access
    * token, not a wallet admin key. `funding_source_balance_msat` is added only when that
    * token's user is the superuser or in `lnbits_admin_users`. The users-API bearer is that
-   * token when it is set. A missing or non-numeric balance, a non-empty
-   * `funding_source_error`, or any HTTP failure is an unreadable check — never a pause.
+   * token when it is set. VoidWallet, an explicitly disconnected source, or a non-empty
+   * `funding_source_error` is down. Missing balance or HTTP failures stay unreadable/fail-open.
    * The error text is dropped; an NWC failure can contain the connection URL.
    */
   async readFundingSource(): Promise<BalanceRead> {
@@ -276,15 +276,21 @@ function isTimeout(error: unknown): boolean {
   return code === 'ETIMEDOUT' || code === 'ECONNABORTED' || error.name === 'TimeoutError'
 }
 
-/** Success is only a safe integer balance and no funding-source error string. */
+/** Confirmed source failures take precedence over a balance, including a reported zero. */
 export function interpretFundingSourceStatus(body: unknown): BalanceRead {
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     return {ok: false, reason: 'invalid_response'}
   }
   const record = body as Record<string, unknown>
+  if (record.funding_source === 'VoidWallet') {
+    return {ok: false, down: true, reason: 'void_wallet'}
+  }
   const error = record.funding_source_error
   if (error !== undefined && error !== null && error !== '') {
-    return {ok: false, reason: 'funding_source_error'}
+    return {ok: false, down: true, reason: 'funding_source_error'}
+  }
+  if (record.funding_source === null || record.funding_source === '') {
+    return {ok: false, reason: 'invalid_response'}
   }
   const balance = record.funding_source_balance_msat
   if (typeof balance !== 'number' || !Number.isSafeInteger(balance) || balance < 0) {

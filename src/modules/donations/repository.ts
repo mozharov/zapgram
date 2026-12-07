@@ -377,7 +377,7 @@ export function createDonationRepository(database: AppDatabase) {
     }) {
       // Recovery and the original payer may reach the ledger concurrently for the same period.
       const paymentHash = input.paymentHash
-      if (input.kind === 'monthly' && paymentHash) {
+      if (paymentHash) {
         return database.transaction(
           tx => {
             const existing = tx

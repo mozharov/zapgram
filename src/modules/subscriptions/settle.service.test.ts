@@ -1,4 +1,5 @@
-import {beforeEach, describe, expect, test} from 'bun:test'
+import {beforeEach, describe, expect, mock, test} from 'bun:test'
+import {SendPausedError} from '@core/errors/send-paused.js'
 import {createChatRepository} from '@modules/chats/repository.js'
 import {createUserRepository} from '@modules/users/repository.js'
 import {translate} from '@telegram/i18n/i18n.js'
@@ -145,6 +146,77 @@ describe('settle service (characterization)', () => {
     expect(notifier.calls.filter(c => c.kind === 'send')).toHaveLength(2)
     expect(paidBolt11s.length).toBeGreaterThanOrEqual(1)
   })
+
+  for (const leg of ['owner', 'fee', 'refund'] as const) {
+    test(`a paused ${leg} payout is kept without an error stack and resumes once`, async () => {
+      const log = {
+        info: mock((_obj: unknown, _msg?: string) => {}),
+        error: mock(() => {}),
+        warn: mock(() => {}),
+        debug() {},
+      }
+      const deps = baseDeps({log: log as unknown as SettleServiceDeps['log']})
+      const pay = deps.masterWallet.payInvoice
+      let down = false
+      deps.masterWallet.payInvoice = async (bolt11, options) => {
+        if (down && (leg !== 'fee' || bolt11.startsWith('fee-'))) throw new SendPausedError()
+        return pay(bolt11, options)
+      }
+      const settle = createSettleService(deps)
+      const intent = await intents.create({userId: 2, chatId: -100, kind: 'join'})
+      let payment = await createPayment({intentId: intent.id})
+      if (leg === 'refund') {
+        expect(await settle.complete(payment)).toBe('settled')
+        payment = await createPayment({
+          intentId: intent.id,
+          paymentHash: 'duplicate-hash',
+          paymentRequest: 'duplicate-invoice',
+          isCurrent: false,
+        })
+      }
+      notifier.calls.length = 0
+      down = true
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        expect(await settle.complete(payment)).toBe('kept')
+        const kept = await payments.findById(payment.id)
+        if (!kept) throw new Error('Paused payment was lost')
+        expect(kept.settleAttempts).toBe(attempt)
+        expect(kept.attemptStatus).toBe('pending')
+        expect(
+          kept[
+            leg === 'refund' ? 'refundPayoutHash' : leg === 'fee' ? 'feePayoutHash' : 'payoutHash'
+          ],
+        ).toBeTruthy()
+        payment = kept
+      }
+      const endsAt = (await subscriptions.findByUserAndChat(2, -100))?.endsAt
+      expect(notifier.calls).toEqual([])
+      expect(log.error).not.toHaveBeenCalled()
+      const pauses = log.info.mock.calls.filter(call => String(call[1]).includes('paused'))
+      expect(pauses).toHaveLength(2)
+      expect(
+        pauses.every(call => JSON.stringify(call[0]) === JSON.stringify({paymentId: payment.id})),
+      ).toBe(true)
+      // Only a preceding owner leg (or the original winner for a refund) can have paid.
+      expect(paidBolt11s.filter(bolt11 => !bolt11.startsWith('fee-'))).toHaveLength(
+        leg === 'owner' ? 0 : 1,
+      )
+      expect(paidBolt11s.filter(bolt11 => bolt11.startsWith('fee-'))).toHaveLength(
+        leg === 'refund' ? 1 : 0,
+      )
+
+      down = false
+      expect(await settle.complete(payment)).toBe('settled')
+      const completed = await payments.findById(payment.id)
+      if (completed) expect(await settle.complete(completed)).toBe('settled')
+      expect((await subscriptions.findByUserAndChat(2, -100))?.endsAt).toEqual(endsAt)
+      expect(paidBolt11s.filter(bolt11 => !bolt11.startsWith('fee-'))).toHaveLength(
+        leg === 'refund' ? 2 : 1,
+      )
+      expect(paidBolt11s.filter(bolt11 => bolt11.startsWith('fee-'))).toHaveLength(1)
+      expect(log.error).not.toHaveBeenCalled()
+    })
+  }
 
   test('2. settledAt already set: subscription not extended again, settle completes', async () => {
     const settle = buildService()

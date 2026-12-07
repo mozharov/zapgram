@@ -9,9 +9,12 @@ import {createDb, migrateDb} from '@infra/db/client.js'
 import {createInvoiceOriginLookup, probeAdminPaymentList} from '@infra/lnbits/invoice-origin.js'
 import {createMasterWallet, type MasterWalletInstance} from '@infra/lnbits/master-wallet.js'
 import {
+  BACKEND_FUNDING_SOURCE_STATE,
   BACKEND_LIQUIDITY_CHECK_FAILED,
   BACKEND_LIQUIDITY_MODE,
+  type BalanceRead,
   createOutgoingLiquidityGuard,
+  type OutgoingLiquidityGuard,
   probeFundingSource,
   SEND_PAUSED_NO_BACKEND_LIQUIDITY,
 } from '@infra/lnbits/outgoing-liquidity.js'
@@ -128,6 +131,7 @@ export type AppContainer = {
   posthog: ReturnType<typeof createPostHog>
   db: AppDatabase
   bot: Bot<BotContext>
+  outgoingLiquidity?: OutgoingLiquidityGuard
   masterWallet: MasterWalletInstance
   rates: RateService
   notifier: Notifier
@@ -185,11 +189,30 @@ export async function createContainer(env: NodeJS.ProcessEnv = process.env): Pro
     )
   }
   const guardEnabled = config.BACKEND_LIQUIDITY_GUARD === 'on'
+  let initialRead: BalanceRead | undefined
+  const liquidityMode = guardEnabled
+    ? await probeFundingSource({
+        hasBearer: Boolean(config.LNBITS_BEARER_TOKEN),
+        read: async () => {
+          initialRead = await masterWallet.readFundingSource()
+          return initialRead
+        },
+        probeClassify: () => probeAdminPaymentList(config.LNBITS_URL, config.LNBITS_BEARER_TOKEN),
+      })
+    : {mode: 'disabled' as const, reason: 'guard_off' as const, classify: 'skipped' as const}
   const outgoingLiquidity = guardEnabled
     ? createOutgoingLiquidityGuard({
         classifyInvoice: createInvoiceOriginLookup(config.LNBITS_URL, config.LNBITS_BEARER_TOKEN),
         readBalance: () => masterWallet.readFundingSource(),
         log,
+        initialRead,
+        captureSourceState: properties => {
+          posthog?.capture({
+            distinctId: 'lnbits-backend',
+            event: BACKEND_FUNDING_SOURCE_STATE,
+            properties: {$process_person_profile: false, ...properties},
+          })
+        },
         capturePaused: properties => {
           posthog?.capture({
             distinctId: 'lnbits-backend',
@@ -208,13 +231,6 @@ export async function createContainer(env: NodeJS.ProcessEnv = process.env): Pro
       })
     : undefined
   if (outgoingLiquidity) masterWallet.useOutgoingLiquidity(outgoingLiquidity)
-  const liquidityMode = outgoingLiquidity
-    ? await probeFundingSource({
-        hasBearer: Boolean(config.LNBITS_BEARER_TOKEN),
-        read: () => masterWallet.readFundingSource(),
-        probeClassify: () => probeAdminPaymentList(config.LNBITS_URL, config.LNBITS_BEARER_TOKEN),
-      })
-    : {mode: 'disabled' as const, reason: 'guard_off' as const, classify: 'skipped' as const}
   if (liquidityMode.reason === 'zero_balance') {
     log.warn(
       {
@@ -613,6 +629,7 @@ export async function createContainer(env: NodeJS.ProcessEnv = process.env): Pro
     db,
     bot,
     masterWallet,
+    outgoingLiquidity,
     rates,
     notifier,
     notificationChrome,

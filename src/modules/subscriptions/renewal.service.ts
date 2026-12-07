@@ -191,10 +191,14 @@ export function createRenewalService(deps: RenewalServiceDeps): RenewalService {
       const result = await wallet.payInvoice(invoice, {knownInternal: true})
       return {success: !!result}
     } catch (error) {
-      deps.log.error(
-        {error, subscriptionId: subscription.id},
-        payStarted ? 'Error paying invoice from balance' : 'Error in attemptPaymentFromBalance',
-      )
+      if (error instanceof SendPausedError) {
+        deps.log.info({subscriptionId: subscription.id}, 'Auto-renew balance payment paused')
+      } else {
+        deps.log.error(
+          {error, subscriptionId: subscription.id},
+          payStarted ? 'Error paying invoice from balance' : 'Error in attemptPaymentFromBalance',
+        )
+      }
       return {
         success: false,
         pending:

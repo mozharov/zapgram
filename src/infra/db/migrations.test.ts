@@ -20,6 +20,61 @@ type JournalEntry = {idx: number; when: number; tag: string}
 const journalUrl = new URL('../../../drizzle/meta/_journal.json', import.meta.url)
 const journal = JSON.parse(readFileSync(journalUrl, 'utf8')) as {entries: JournalEntry[]}
 
+test('0031 conservatively treats legacy fees as attempted and preserves their invoices', () => {
+  const sqlite = new Database(':memory:')
+  const read = (path: string) =>
+    readFileSync(new URL(`../../../drizzle/${path}`, import.meta.url), 'utf8')
+  try {
+    for (const entry of journal.entries.filter(entry => entry.idx <= 30))
+      sqlite.exec(read(`${entry.tag}.sql`))
+    sqlite.exec(`INSERT INTO users (id) VALUES (1), (2);
+      INSERT INTO dm_transfers (id, from_user_id, to_user_id, sats, status, phase,
+        fee_hash, fee_bolt11, notice_sent, sender_notified) VALUES
+        ('legacy', 1, 2, 21, 'settled', 'settled', 'fee-hash', 'fee-bolt11', 1, 1);`)
+    const before = sqlite.query('SELECT * FROM dm_transfers').get() as Record<string, unknown>
+    // bun:sqlite 1.3 (CI) can no-op a multi-statement exec when `-->` sits on the same line as `;`.
+    for (const statement of read('0031_dm_fee_recovery.sql').split('--> statement-breakpoint')) {
+      const sql = statement.trim()
+      if (sql) sqlite.exec(sql)
+    }
+    // bun:sqlite 1.3 may cache `SELECT *` prepared before the ALTER and hide new columns.
+    const columns = sqlite.query('PRAGMA table_info(dm_transfers)').all() as {
+      name: string
+      dflt_value: string | null
+    }[]
+    expect(columns.map(column => column.name)).toContain('fee_amount_sats')
+    expect(columns.map(column => column.name)).toContain('fee_pay_attempted')
+    expect(columns.map(column => column.name)).toContain('fee_pay_attempts')
+    expect(columns.map(column => column.name)).toContain('fee_pay_claim_expires_at')
+    expect(columns.find(column => column.name === 'fee_pay_attempted')?.dflt_value).toBe('true')
+    expect(columns.find(column => column.name === 'fee_pay_attempts')?.dflt_value).toBe('1')
+    expect(
+      sqlite
+        .query(
+          `SELECT fee_amount_sats, fee_pay_attempted, fee_pay_attempts, fee_pay_claim_expires_at,
+            fee_hash, fee_bolt11, notice_sent, sender_notified FROM dm_transfers`,
+        )
+        .get(),
+    ).toEqual({
+      fee_amount_sats: null,
+      fee_pay_attempted: 1,
+      fee_pay_attempts: 1,
+      fee_pay_claim_expires_at: null,
+      fee_hash: before.fee_hash,
+      fee_bolt11: before.fee_bolt11,
+      notice_sent: before.notice_sent,
+      sender_notified: before.sender_notified,
+    })
+    const previous = JSON.parse(read('meta/0030_snapshot.json'))
+    const current = JSON.parse(read('meta/0031_snapshot.json'))
+    expect(current.prevId).toBe(previous.id)
+    expect(current.tables.donations).toEqual(previous.tables.donations)
+    expect(current.tables.dm_transfers.columns.fee_pay_attempted.default).toBe(true)
+  } finally {
+    sqlite.close()
+  }
+})
+
 test('migration journal timestamps strictly increase, so no entry is skipped on an existing db', () => {
   const offenders = journal.entries
     .map((entry, index) => ({entry, previous: journal.entries[index - 1]}))

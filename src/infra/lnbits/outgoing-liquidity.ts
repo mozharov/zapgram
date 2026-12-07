@@ -15,6 +15,7 @@ export const BACKEND_LIQUIDITY_FAILURE_CACHE_MS = 5_000
 export const SEND_PAUSED_NO_BACKEND_LIQUIDITY = 'send_paused_no_backend_liquidity'
 export const BACKEND_LIQUIDITY_CHECK_FAILED = 'backend_liquidity_check_failed'
 export const BACKEND_LIQUIDITY_MODE = 'backend_liquidity_mode'
+export const BACKEND_FUNDING_SOURCE_STATE = 'backend_funding_source_state'
 
 /**
  * Why a check did not produce a usable balance. The payment still proceeds.
@@ -25,29 +26,34 @@ export type LiquidityCheckReason =
   | 'not_found'
   | 'http_error'
   | 'timeout'
-  | 'funding_source_error'
   | 'balance_missing'
   | 'invalid_response'
   | 'classify_failed'
   | 'fee_reserve'
   | 'invalid_invoice'
 
+export type FundingSourceDownReason = 'void_wallet' | 'funding_source_error'
+
+export type FundingSourceState = {state: 'down' | 'up'; reason: FundingSourceDownReason | 'ok'}
+
 export type BalanceRead =
   | {ok: true; balanceMsat: number}
-  | {ok: false; reason: LiquidityCheckReason}
+  | {ok: false; reason: LiquidityCheckReason; down?: false}
+  | {ok: false; down: true; reason: FundingSourceDownReason}
 
 export type InvoiceOrigin = 'internal' | 'external' | 'unknown'
 
 export type ClassifyProbe = 'ok' | 'failed' | 'missing_bearer' | 'skipped'
 
 export type LiquidityMode = {
-  mode: 'active' | 'degraded' | 'disabled'
+  mode: 'active' | 'degraded' | 'disabled' | 'down'
   reason:
     | 'ok'
     | 'missing_bearer'
     | 'zero_balance'
     | 'guard_off'
     | LiquidityCheckReason
+    | FundingSourceDownReason
     | 'check_failed'
   /** Whether the admin payment list used to classify invoices answered. */
   classify: ClassifyProbe
@@ -62,6 +68,8 @@ export type LiquidityHold = {
 }
 
 export type OutgoingLiquidityGuard = {
+  /** Read cached status, or refresh it for the periodic check. A down source is a result, not a throw. */
+  check(options?: {refresh?: boolean}): Promise<BalanceRead | undefined>
   assertCanPay(input: {
     bolt11: string
     payerWalletId?: string
@@ -124,14 +132,15 @@ export function payAlreadyPaid(error: unknown): boolean {
 }
 
 /**
- * Pause only an external payment whose funding-source balance was actually read and is short.
- * Internal invoices never touch the funding source. Any failed or unreadable check lets the
- * payment continue, the way it did before the check existed.
+ * A confirmed down source pauses every LNbits pay. A healthy source with low balance pauses
+ * only external payments; internal invoices remain ledger moves. Unreadable status stays fail-open.
  */
 export function createOutgoingLiquidityGuard(deps: {
   classifyInvoice: (bolt11: string, payerWalletId?: string) => Promise<InvoiceOrigin>
   readBalance: () => Promise<BalanceRead>
   log?: AppLogger
+  initialRead?: BalanceRead
+  captureSourceState?: (properties: FundingSourceState) => void
   capturePaused?: (properties: {
     amount_msat: number
     fee_reserve_msat: number | null
@@ -151,6 +160,8 @@ export function createOutgoingLiquidityGuard(deps: {
   let generation = 0
   let cached: {balanceMsat: number; at: number; generation: number} | null = null
   let failedRead: {reason: LiquidityCheckReason; at: number} | null = null
+  let downRead: {read: BalanceRead; at: number} | null = null
+  let sourceDown = false
   let inFlight: Promise<BalanceRead> | null = null
   const outstanding = new Map<string, Reservation>()
   const lastFailureEventAt = new Map<string, number>()
@@ -168,6 +179,27 @@ export function createOutgoingLiquidityGuard(deps: {
     }
   }
 
+  function observe(read: BalanceRead): void {
+    // An unreadable status is neither evidence of an outage nor of recovery.
+    if (!read.ok && !read.down) return
+    const down = !read.ok
+    if (sourceDown === down) return
+    sourceDown = down
+    const properties: FundingSourceState = {
+      state: down ? 'down' : 'up',
+      reason: read.ok ? 'ok' : read.reason,
+    }
+    if (down) deps.log?.error(properties, 'LNbits funding source unavailable')
+    else deps.log?.info(properties, 'LNbits funding source recovered')
+    try {
+      deps.captureSourceState?.(properties)
+    } catch {
+      // Analytics must never decide whether the payment is attempted.
+    }
+  }
+
+  if (deps.initialRead) observe(deps.initialRead)
+
   function reservedMsat(): number {
     let sum = 0
     // A settled hold is already in the next server balance. Subtracting it again
@@ -176,16 +208,25 @@ export function createOutgoingLiquidityGuard(deps: {
     return sum
   }
 
-  async function balance(): Promise<BalanceRead> {
+  function freshBalance(): BalanceRead | undefined {
     const at = now()
+    if (downRead && at - downRead.at < ttlMs) return downRead.read
     if (cached && at - cached.at < ttlMs) return {ok: true, balanceMsat: cached.balanceMsat}
     if (failedRead && at - failedRead.at < failureTtlMs) {
       return {ok: false, reason: failedRead.reason}
     }
+    return undefined
+  }
+
+  async function balance(refresh = false): Promise<BalanceRead> {
+    const fresh = refresh ? undefined : freshBalance()
+    if (fresh) return fresh
     if (!inFlight) {
       inFlight = deps
         .readBalance()
         .then(read => {
+          observe(read)
+          downRead = null
           if (read.ok) {
             generation += 1
             // A fresh server balance does not include pays still in flight. Keep those holds.
@@ -197,7 +238,13 @@ export function createOutgoingLiquidityGuard(deps: {
             failedRead = null
             return {ok: true as const, balanceMsat: cached.balanceMsat}
           }
-          failedRead = {reason: read.reason, at: now()}
+          cached = null
+          if (read.down) {
+            downRead = {read, at: now()}
+            failedRead = null
+          } else {
+            failedRead = {reason: read.reason, at: now()}
+          }
           return read
         })
         .finally(() => {
@@ -230,6 +277,7 @@ export function createOutgoingLiquidityGuard(deps: {
     bolt11: string,
     feeReserveMsat: () => Promise<number>,
     payerWalletId: string | undefined,
+    read: Exclude<BalanceRead, {down: true}>,
   ): Promise<LiquidityHold | undefined> {
     let amountMsat: number
     let paymentHash: string
@@ -254,7 +302,6 @@ export function createOutgoingLiquidityGuard(deps: {
       return {msat: existing.msat, generation: existing.generation, paymentHash, walletId}
     }
 
-    const read = await balance()
     if (!read.ok) {
       noteFailure(read.reason)
       return
@@ -350,25 +397,43 @@ export function createOutgoingLiquidityGuard(deps: {
     return queued
   }
 
+  async function check(options?: {refresh?: boolean}): Promise<BalanceRead | undefined> {
+    if (!hasBearer) return
+    return schedule(() => balance(options?.refresh), 'check')
+  }
+
   return {
+    check,
     async assertCanPay(input) {
-      // A just-created local invoice never touches the funding source.
-      if (input.knownInternal) return
-      // No bearer means classification cannot succeed. Startup already said so.
       if (!hasBearer) return
-      // Classification stays outside the pay queue. An internal transfer must not wait
-      // while an external pay is stuck on a hung funding-source status.
-      const origin = await deps.classifyInvoice(input.bolt11, input.payerWalletId)
-      if (origin === 'internal') return
-      if (origin === 'unknown') {
-        noteFailure('classify_failed')
-        return
+      // Classification stays outside the queue so reservation completions retain priority.
+      const origin = input.knownInternal
+        ? 'internal'
+        : await deps.classifyInvoice(input.bolt11, input.payerWalletId)
+      // Internal pays do not reserve liquidity. A fresh status can decide availability
+      // without waiting behind an external fee quote or a forced status refresh.
+      if (origin === 'internal') {
+        const fresh = freshBalance()
+        if (fresh) {
+          if (!fresh.ok && fresh.down) {
+            throw new SendPausedError({analytics: {reason: fresh.reason}})
+          }
+          return
+        }
       }
-      // A previous pause rejects the chain. Swallow it so the next payment is still checked.
-      return schedule(
-        () => assertExternal(input.bolt11, input.feeReserveMsat, input.payerWalletId),
-        'check',
-      )
+      return schedule(async () => {
+        // Availability applies even to known internal invoices and failed classification.
+        const read = await balance()
+        if (!read.ok && read.down) {
+          throw new SendPausedError({analytics: {reason: read.reason}})
+        }
+        if (origin === 'internal') return
+        if (origin === 'unknown') {
+          noteFailure('classify_failed')
+          return
+        }
+        return assertExternal(input.bolt11, input.feeReserveMsat, input.payerWalletId, read)
+      }, 'check')
     },
     settle(hold) {
       // Ahead of balance checks that have not started. Still after the check already in flight,
@@ -420,6 +485,7 @@ export async function probeFundingSource(input: {
   }
   try {
     const read = await input.read()
+    if (!read.ok && read.down) return {mode: 'down', reason: read.reason, classify}
     // NWC without get_balance returns 0 and an empty error. Keep pausing on a real zero,
     // but say so on the startup event: the only off switch is BACKEND_LIQUIDITY_GUARD=off.
     if (read.ok && read.balanceMsat === 0) {

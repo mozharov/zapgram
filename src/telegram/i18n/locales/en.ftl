@@ -139,7 +139,7 @@ error =
     .payment-pending = <b>⏳ The payment is still being checked.</b>
 
         Its result will appear in your wallet history. Do not pay again.
-    .send-paused = <b>⏸ Sending is temporarily paused.</b>
+    .send-paused = <b>⏸ Sending is temporarily unavailable.</b>
         Your funds are safe. Try again later.
 
 start = <img src="https://zapgram.mozharov.me/assets/bot-description-en.png"/>

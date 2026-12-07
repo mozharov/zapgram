@@ -70,7 +70,62 @@ function guard(input: {
 }
 
 describe('createOutgoingLiquidityGuard', () => {
-  test('an internal invoice is not checked against the backend', async () => {
+  for (const read of [
+    {ok: true, balanceMsat: 0},
+    {ok: false, down: true, reason: 'void_wallet'},
+    {ok: false, reason: 'timeout'},
+  ] satisfies BalanceRead[]) {
+    for (const knownInternal of [true, false]) {
+      test(`internal payment does not wait for a hung balance read with fresh ${JSON.stringify(read)} cache (known=${knownInternal})`, async () => {
+        let release!: (read: BalanceRead) => void
+        let started!: () => void
+        const reading = new Promise<void>(resolve => {
+          started = resolve
+        })
+        const hung = new Promise<BalanceRead>(resolve => {
+          release = resolve
+        })
+        let reads = 0
+        const liquidity = createOutgoingLiquidityGuard({
+          classifyInvoice: async () => 'internal',
+          readBalance: () => {
+            reads += 1
+            if (reads === 1) return Promise.resolve(read)
+            started()
+            return hung
+          },
+        })
+        await liquidity.check()
+        const refresh = liquidity.check({refresh: true})
+        await reading
+        try {
+          const pay = liquidity.assertCanPay({
+            bolt11: invoice.bolt11,
+            knownInternal,
+            feeReserveMsat: async () => {
+              throw new Error('must not quote internal payments')
+            },
+          })
+          // Bound the regression without leaving a hung refresh behind after a failure.
+          const result = await Promise.race([
+            pay.then(
+              () => 'allowed',
+              error => error,
+            ),
+            Bun.sleep(100).then(() => 'waiting'),
+          ])
+          if (!read.ok && read.down) expect(result).toBeInstanceOf(SendPausedError)
+          else expect(result).toBe('allowed')
+          expect(reads).toBe(2)
+        } finally {
+          release(read)
+          await refresh
+        }
+      })
+    }
+  }
+
+  test('an internal invoice checks availability but ignores a healthy zero balance', async () => {
     let reads = 0
     const {pay} = guard({
       origin: 'internal',
@@ -81,7 +136,7 @@ describe('createOutgoingLiquidityGuard', () => {
     })
 
     await expect(pay()).resolves.toBeUndefined()
-    expect(reads).toBe(0)
+    expect(reads).toBe(1)
   })
 
   test('zero backend balance pauses an external payment without the fee lookup', async () => {
@@ -115,7 +170,6 @@ describe('createOutgoingLiquidityGuard', () => {
       'timeout',
       'unauthorized',
       'not_found',
-      'funding_source_error',
       'balance_missing',
       'invalid_response',
     ] as const
@@ -194,38 +248,9 @@ describe('createOutgoingLiquidityGuard', () => {
     expect(reads).toBe(2)
   })
 
-  test('an internal payment does not wait for a hung balance read', async () => {
-    let finish: (read: BalanceRead) => void = () => {}
-    const hung = new Promise<BalanceRead>(resolve => {
-      finish = resolve
-    })
-    let reads = 0
-    const liquidity = createOutgoingLiquidityGuard({
-      classifyInvoice: async bolt11 => (bolt11 === invoice.bolt11 ? 'external' : 'internal'),
-      readBalance: () => {
-        reads += 1
-        return hung
-      },
-    })
-    const external = liquidity.assertCanPay({
-      bolt11: invoice.bolt11,
-      feeReserveMsat: async () => 2_000,
-    })
-    try {
-      await Promise.race([
-        liquidity.assertCanPay({
-          bolt11: second.bolt11,
-          feeReserveMsat: async () => 2_000,
-        }),
-        new Promise((_resolve, reject) => {
-          setTimeout(() => reject(new Error('internal pay waited on the balance read')), 500)
-        }),
-      ])
-    } finally {
-      finish({ok: false, reason: 'timeout'})
-    }
-    expect(reads).toBe(1)
-    await expect(external).resolves.toBeUndefined()
+  test('an internal payment stays fail-open on an unreadable status', async () => {
+    const {pay} = guard({origin: 'internal', read: async () => ({ok: false, reason: 'timeout'})})
+    await expect(pay()).resolves.toBeUndefined()
   })
 
   test('a successful balance is reused until the cache window passes', async () => {
@@ -417,7 +442,7 @@ describe('createOutgoingLiquidityGuard', () => {
     })
   }
 
-  test('knownInternal does not classify or read the balance', async () => {
+  test('knownInternal checks availability without classification', async () => {
     let classified = 0
     let reads = 0
     const liquidity = createOutgoingLiquidityGuard({
@@ -438,7 +463,7 @@ describe('createOutgoingLiquidityGuard', () => {
       }),
     ).resolves.toBeUndefined()
     expect(classified).toBe(0)
-    expect(reads).toBe(0)
+    expect(reads).toBe(1)
   })
 
   test('an already-paid new hold forgets the cached balance instead of restoring it', async () => {
@@ -694,7 +719,7 @@ test('a non-string funding source error is not treated as a healthy balance', ()
       funding_source_balance_msat: 5,
       funding_source_error: {detail: 'nwc'},
     }),
-  ).toEqual({ok: false, reason: 'funding_source_error'})
+  ).toEqual({ok: false, down: true, reason: 'funding_source_error'})
   expect(
     interpretFundingSourceStatus({funding_source_balance_msat: 5, funding_source_error: ''}),
   ).toEqual({ok: true, balanceMsat: 5})
@@ -734,4 +759,136 @@ test('a pause log does not include the invoice', async () => {
 test('event names stay stable', () => {
   expect(SEND_PAUSED_NO_BACKEND_LIQUIDITY).toBe('send_paused_no_backend_liquidity')
   expect(BACKEND_LIQUIDITY_CHECK_FAILED).toBe('backend_liquidity_check_failed')
+})
+
+for (const reason of ['void_wallet', 'funding_source_error'] as const) {
+  test(`${reason} is down even without invoice classification`, async () => {
+    const mode = await probeFundingSource({
+      hasBearer: true,
+      read: async () => ({ok: false, down: true, reason}),
+      probeClassify: async () => false,
+    })
+    expect(mode).toEqual({mode: 'down', reason, classify: 'failed'})
+    for (const origin of ['internal', 'external', 'unknown'] as const) {
+      const {pay, failed, paused} = guard({
+        origin,
+        read: async () => ({ok: false, down: true, reason}),
+      })
+      await expect(pay()).rejects.toBeInstanceOf(SendPausedError)
+      expect(failed).toEqual([])
+      expect(paused).toEqual([])
+    }
+  })
+}
+
+test('status distinguishes VoidWallet from unreadable status', () => {
+  expect(
+    interpretFundingSourceStatus({funding_source: 'VoidWallet', funding_source_balance_msat: 0}),
+  ).toEqual({ok: false, down: true, reason: 'void_wallet'})
+  // Missing balance/error must not hide a confirmed VoidWallet.
+  expect(interpretFundingSourceStatus({funding_source: 'VoidWallet'})).toEqual({
+    ok: false,
+    down: true,
+    reason: 'void_wallet',
+  })
+  for (const funding_source of [null, '']) {
+    for (const funding_source_balance_msat of [undefined, 0, 100_000]) {
+      expect(interpretFundingSourceStatus({funding_source, funding_source_balance_msat})).toEqual({
+        ok: false,
+        reason: 'invalid_response',
+      })
+    }
+    expect(
+      interpretFundingSourceStatus({funding_source, funding_source_error: 'unavailable'}),
+    ).toEqual({ok: false, down: true, reason: 'funding_source_error'})
+  }
+  expect(interpretFundingSourceStatus({server_time: 123})).toEqual({
+    ok: false,
+    reason: 'balance_missing',
+  })
+  expect(
+    interpretFundingSourceStatus({funding_source: 'NWCWallet', funding_source_balance_msat: 0}),
+  ).toEqual({ok: true, balanceMsat: 0})
+})
+
+test('down state uses a short cache and records only entry and confirmed recovery', async () => {
+  let clock = 0
+  let read: BalanceRead = {ok: false, down: true, reason: 'void_wallet'}
+  let reads = 0
+  const states: unknown[] = []
+  const lines: string[] = []
+  const liquidity = createOutgoingLiquidityGuard({
+    classifyInvoice: async () => {
+      throw new Error('must not classify known internal invoices')
+    },
+    readBalance: async () => {
+      reads += 1
+      return read
+    },
+    initialRead: read,
+    captureSourceState: event => {
+      states.push(event)
+    },
+    now: () => clock,
+    log: createLogger(
+      {LOG_LEVEL: 'info', NODE_ENV: 'test'},
+      new Writable({
+        write(chunk, _encoding, callback) {
+          lines.push(String(chunk))
+          callback()
+        },
+      }),
+    ),
+  })
+  const pay = () =>
+    liquidity.assertCanPay({
+      bolt11: invoice.bolt11,
+      knownInternal: true,
+      feeReserveMsat: async () => {
+        throw new Error('must not quote')
+      },
+    })
+  await expect(pay()).rejects.toBeInstanceOf(SendPausedError)
+  await liquidity.check()
+  await expect(pay()).rejects.toBeInstanceOf(SendPausedError)
+  expect(reads).toBe(1)
+  clock += 45_000
+  await liquidity.check()
+  expect(reads).toBe(2)
+  expect(states).toEqual([{state: 'down', reason: 'void_wallet'}])
+  read = {ok: false, reason: 'timeout'}
+  clock += 45_000
+  await expect(pay()).resolves.toBeUndefined() // Unreadable remains fail-open, including after down.
+  expect(states).toHaveLength(1) // No false recovery from an unreadable status.
+  read = {ok: true, balanceMsat: 0}
+  clock += 5_000
+  await expect(pay()).resolves.toBeUndefined()
+  await liquidity.check()
+  expect(states).toEqual([
+    {state: 'down', reason: 'void_wallet'},
+    {state: 'up', reason: 'ok'},
+  ])
+  const logs = lines.map(line => JSON.parse(line))
+  expect(logs.filter(line => line.msg === 'LNbits funding source unavailable')).toEqual([
+    expect.objectContaining({level: 'error', reason: 'void_wallet'}),
+  ])
+  expect(logs.filter(line => line.msg === 'LNbits funding source recovered')).toEqual([
+    expect.objectContaining({level: 'info', reason: 'ok'}),
+  ])
+})
+
+test('source-state analytics cannot prevent outage enforcement or recovery', async () => {
+  let read: BalanceRead = {ok: false, down: true, reason: 'void_wallet'}
+  const liquidity = createOutgoingLiquidityGuard({
+    classifyInvoice: async () => 'internal',
+    readBalance: async () => read,
+    captureSourceState: () => {
+      throw new Error('analytics unavailable')
+    },
+    ttlMs: 0,
+  })
+  const input = {bolt11: invoice.bolt11, feeReserveMsat: async () => 0}
+  await expect(liquidity.assertCanPay(input)).rejects.toBeInstanceOf(SendPausedError)
+  read = {ok: true, balanceMsat: 0}
+  await expect(liquidity.assertCanPay(input)).resolves.toBeUndefined()
 })

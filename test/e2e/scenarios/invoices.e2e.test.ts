@@ -494,11 +494,11 @@ test('an invoice the bot issued itself is paid with a zero fee', async () => {
 
   const receipt = String(e2e.tg.last('editMessageText')?.text)
   expect(receipt).toMatch(/Fee: <b>0 sats(?: \(\$[^)]+\))?<\/b>/)
-  // An invoice this instance issued is settled internally. The pay looks the hash up and does
-  // not ask the funding source for a balance or a routing reserve.
+  // An invoice this instance issued is settled internally. Status still checks availability,
+  // but no routing reserve is needed and a healthy zero backend balance would be fine.
   const paths = lnPathsSince(mark)
   expect(paths.filter(path => path === 'GET /api/v1/payments/fee-reserve')).toHaveLength(0)
-  expect(paths).not.toContain('GET /api/v1/status')
+  expect(paths).toContain('GET /api/v1/status')
   expect(paths.some(path => path.startsWith('GET /api/v1/payments/'))).toBe(true)
   expectNoErrors(e2e.logs)
 })

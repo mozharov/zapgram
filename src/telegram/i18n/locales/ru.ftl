@@ -139,7 +139,7 @@ error =
     .payment-pending = <b>⏳ Платёж ещё проверяется.</b>
 
         Результат появится в истории кошелька. Не плати этот счёт повторно.
-    .send-paused = <b>⏸ Отправка временно на паузе.</b>
+    .send-paused = <b>⏸ Отправка временно недоступна.</b>
         Средства в безопасности. Попробуй позже.
 
 start = <img src="https://zapgram.mozharov.me/assets/bot-description-ru.png"/>
