@@ -291,29 +291,35 @@ export function createDmTransferService(deps: DmTransferDeps) {
     const row = await deps.transfers.get(input.attemptId)
     if (row.status !== 'settled') return 'skipped'
     if (row.feeSkipped) return 'skipped'
+    if (row.feeHash && (await deps.findDonation(row.feeHash))) return 'collected'
     const user = await deps.getUser(input.fromUserId)
-    if (!shouldApplyDonation(user.donationScope, 'tip')) return 'skipped'
     const amountSats = computeDonationSats(row.sats, user.donationPercent)
-    if (amountSats <= 0) return 'skipped'
-
-    if (row.feeHash) {
-      const state = await lookupFeeQuiet(row.feeHash)
-      if (state === 'paid') {
-        await recordFee(input.fromUserId, row.feeHash, amountSats)
-        return 'collected'
-      }
-      return 'failed'
+    if (!shouldApplyDonation(user.donationScope, 'tip') || amountSats <= 0) {
+      await deps.transfers.markFeeSkipped(input.attemptId)
+      return 'skipped'
     }
 
-    if (observeOnly) return 'skipped'
-    const invoice = await deps.createFeeInvoice(amountSats)
-    const saved = await deps.transfers.saveFeeInvoice(input.attemptId, {
-      hash: invoice.payment_hash,
-      bolt11: invoice.bolt11,
-    })
-    if (!saved) return settleFee(input, true)
-    const bolt11 = saved.feeBolt11
-    const hash = saved.feeHash
+    let hash = row.feeHash
+    let bolt11 = row.feeBolt11
+    if (hash) {
+      const state = await lookupFeeQuiet(hash)
+      if (state === 'paid') {
+        await recordFee(input.fromUserId, hash, amountSats)
+        return 'collected'
+      }
+      if (observeOnly) return 'failed'
+    } else {
+      if (observeOnly) return 'skipped'
+      const invoice = await deps.createFeeInvoice(amountSats)
+      const saved = await deps.transfers.saveFeeInvoice(input.attemptId, {
+        hash: invoice.payment_hash,
+        bolt11: invoice.bolt11,
+      })
+      if (!saved) return settleFee(input, true)
+      hash = saved.feeHash
+      bolt11 = saved.feeBolt11
+    }
+
     if (!bolt11 || !hash) return 'failed'
     try {
       await deps.pay(input.fromUserId, bolt11, row.rail)
@@ -335,7 +341,10 @@ export function createDmTransferService(deps: DmTransferDeps) {
         return 'skipped'
       }
       if (error instanceof SendPausedError) {
-        deps.log.info({transferId: row.id}, 'DM transfer fee paused; keeping for recovery')
+        deps.log.info(
+          {transferId: row.id},
+          'DM transfer fee paused; recovery will retry saved invoice',
+        )
         return 'failed'
       }
       captureUserException(deps.posthog, error, input.fromUserId, {
@@ -405,6 +414,7 @@ export function createDmTransferService(deps: DmTransferDeps) {
 
   /**
    * Finish a row without paying it again.
+   * Only the optional fee may be retried, using its saved invoice.
    * `invoice_saved` past the grace period never called pay, so it is abandoned.
    * `pay_unknown` is looked up. Paid becomes settled. A definitive miss past the
    * review window is abandoned. Anything still ambiguous is logged once.

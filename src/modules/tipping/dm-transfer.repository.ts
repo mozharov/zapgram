@@ -1,7 +1,7 @@
 import type {AppDatabase} from '@infra/db/client.js'
-import {dmTransfersTable} from '@infra/db/schema.js'
+import {dmTransfersTable, donationsTable} from '@infra/db/schema.js'
 import type {DmTransfer} from '@infra/db/types.js'
-import {and, asc, eq, inArray, isNull, lt, lte, ne, or} from 'drizzle-orm'
+import {and, asc, eq, inArray, isNotNull, isNull, lt, lte, ne, notExists, or} from 'drizzle-orm'
 
 const OPEN_PHASES = ['pay_unknown', 'provider_accepted', 'needs_review'] as const
 
@@ -287,44 +287,64 @@ export function createDmTransferRepository(database: AppDatabase) {
     },
 
     async listActionable(limit: number, offset: number, now = new Date()) {
-      return database.query.dmTransfersTable.findMany({
-        limit,
-        offset,
-        // Pending pays come before notices. A page of blocked-recipient retries
-        // must not hide a payment whose outcome is still unknown.
-        orderBy: [asc(dmTransfersTable.status), asc(dmTransfersTable.createdAt)],
-        where: or(
-          and(
-            eq(dmTransfersTable.status, 'pending'),
+      return (
+        database
+          .select()
+          .from(dmTransfersTable)
+          .limit(limit)
+          .offset(offset)
+          // Pending pays come before notices. A page of blocked-recipient retries
+          // must not hide a payment whose outcome is still unknown.
+          .orderBy(asc(dmTransfersTable.status), asc(dmTransfersTable.createdAt))
+          .where(
             or(
-              inArray(dmTransfersTable.phase, [
-                'reserved',
-                'invoice_saved',
-                'pay_unknown',
-                'provider_accepted',
-              ]),
               and(
-                eq(dmTransfersTable.phase, 'abandoned'),
+                eq(dmTransfersTable.status, 'pending'),
+                or(
+                  inArray(dmTransfersTable.phase, [
+                    'reserved',
+                    'invoice_saved',
+                    'pay_unknown',
+                    'provider_accepted',
+                  ]),
+                  and(
+                    eq(dmTransfersTable.phase, 'abandoned'),
+                    eq(dmTransfersTable.senderNotified, false),
+                  ),
+                  and(
+                    eq(dmTransfersTable.phase, 'needs_review'),
+                    or(
+                      eq(dmTransfersTable.reviewNotified, false),
+                      isNull(dmTransfersTable.reviewAfter),
+                      lte(dmTransfersTable.reviewAfter, now),
+                    ),
+                  ),
+                ),
+              ),
+              and(
+                eq(dmTransfersTable.status, 'settled'),
+                eq(dmTransfersTable.noticeSent, false),
+                eq(dmTransfersTable.noticeDropped, false),
+              ),
+              and(
+                eq(dmTransfersTable.status, 'settled'),
                 eq(dmTransfersTable.senderNotified, false),
               ),
               and(
-                eq(dmTransfersTable.phase, 'needs_review'),
-                or(
-                  eq(dmTransfersTable.reviewNotified, false),
-                  isNull(dmTransfersTable.reviewAfter),
-                  lte(dmTransfersTable.reviewAfter, now),
+                eq(dmTransfersTable.status, 'settled'),
+                eq(dmTransfersTable.feeSkipped, false),
+                isNotNull(dmTransfersTable.feeHash),
+                // The donation ledger is the durable completion marker, even if lookup is down.
+                notExists(
+                  database
+                    .select()
+                    .from(donationsTable)
+                    .where(eq(donationsTable.paymentHash, dmTransfersTable.feeHash)),
                 ),
               ),
             ),
-          ),
-          and(
-            eq(dmTransfersTable.status, 'settled'),
-            eq(dmTransfersTable.noticeSent, false),
-            eq(dmTransfersTable.noticeDropped, false),
-          ),
-          and(eq(dmTransfersTable.status, 'settled'), eq(dmTransfersTable.senderNotified, false)),
-        ),
-      })
+          )
+      )
     },
   }
 }

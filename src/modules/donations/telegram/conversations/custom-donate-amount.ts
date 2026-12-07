@@ -1,4 +1,4 @@
-import {SendPausedError} from '@core/errors/send-paused.js'
+import {isSendPaused} from '@core/errors/send-paused.js'
 import {isValidDonationAmountSats} from '@core/money/donation.js'
 import {replyDonateHub} from '@modules/donations/telegram/reply-hub.js'
 import {captureBotEvent} from '@telegram/analytics.js'
@@ -111,7 +111,7 @@ export async function customDonateAmount(conversation: BotConversation, ctx: Con
       }),
     )
     await ctx.reply(
-      ctx.t(result.error instanceof SendPausedError ? 'donate.paused' : 'donate.failed', {
+      ctx.t(isSendPaused(result.error) ? 'donate.paused' : 'donate.failed', {
         sats,
         usdSuffix,
       }),

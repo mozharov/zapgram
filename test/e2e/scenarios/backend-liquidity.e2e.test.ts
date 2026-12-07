@@ -4,12 +4,14 @@ import {SendPausedError} from '@core/errors/send-paused.js'
 import {BACKEND_FUNDING_SOURCE_STATE} from '@infra/lnbits/outgoing-liquidity.js'
 import {getJobDefinitions} from '@jobs/scheduler.js'
 import {processMonthlyDonations} from '@modules/donations/jobs/process-monthly-donations.js'
+import {recoverDmTransfers} from '@modules/tipping/jobs/recover-dm-transfers.js'
 import {
   donateAmountRoute,
   donateMonthlyAmountRoute,
   featureFundAmountRoute,
   staticCallback,
 } from '@telegram/callback-data.js'
+import {usdSuffixForSats} from '@telegram/helpers/usd-suffix.js'
 import {translate} from '@telegram/i18n/i18n.js'
 import {encode, toWords} from 'bech32'
 import {PostHog} from 'posthog-node'
@@ -343,6 +345,120 @@ test('a one-shot donation pauses before pay when the invoice is external and the
   expect(outgoingPaysSince(mark)).toEqual([])
   expect((await snapshot(e2e)).lnbits.wallets).toEqual(before.lnbits.wallets)
   expect((await e2e.container.donations.getUserStats(USER_A)).totalSats).toBe(0)
+})
+
+for (const kind of ['one-shot', 'monthly'] as const) {
+  test(`custom ${kind} donation shows paused copy after conversation.external clones the error`, async () => {
+    credit(USER_A, 1000)
+    e2e.ln.state.fundingSource = 'VoidWallet'
+    await backendCheck()
+    const mark = e2e.ln.requests.length
+
+    await e2e.send(
+      privateCallback(
+        kind === 'monthly' ? staticCallback.donateMonthlyCustom : staticCallback.donateCustom,
+      ),
+    )
+    await e2e.send(privateText('21'))
+
+    const texts = messageTexts()
+    const usdSuffix = await usdSuffixForSats(21)
+    expect(
+      texts.some(text =>
+        text.includes(
+          translate(kind === 'monthly' ? 'donate.monthly-paused' : 'donate.paused', 'en', {
+            sats: 21,
+            usdSuffix,
+          }),
+        ),
+      ),
+    ).toBe(true)
+    expect(
+      texts.some(text =>
+        text.includes(
+          translate(kind === 'monthly' ? 'donate.monthly-enable-failed' : 'donate.failed', 'en', {
+            sats: 21,
+            usdSuffix,
+          }),
+        ),
+      ),
+    ).toBe(false)
+    expect(outgoingPaysSince(mark)).toEqual([])
+    expect((await e2e.container.donations.getUserStats(USER_A)).count).toBe(0)
+    if (kind === 'monthly') {
+      expect(await e2e.container.users.getOrThrow(USER_A)).toMatchObject({monthlyDonationSats: 21})
+    }
+    // Pausing creates no owner, fee, or duplicate-refund payout legs.
+    expect(e2e.ln.state.payments.filter(payment => payment.out)).toHaveLength(0)
+  })
+}
+
+test('DM recovery pays the saved paused fee once after both notices finish', async () => {
+  await seedUser(e2e, {id: USER_A, username: 'user_a', donationPercent: 5, donationScope: 'tips'})
+  await seedUser(e2e, {id: USER_B, username: 'user_b'})
+  credit(USER_A, 1000)
+  const {masterWallet, dmTransfers, donations} = e2e.container
+  const createInvoice = masterWallet.createFeeCollectionInvoice.bind(masterWallet)
+  // Keep the real HTTP invoice/pay path; simulate the source going down between the two legs.
+  const issuance = spyOn(masterWallet, 'createFeeCollectionInvoice').mockImplementationOnce(
+    async sats => {
+      const invoice = await createInvoice(sats)
+      e2e.ln.state.fundingSource = 'VoidWallet'
+      await backendCheck()
+      return invoice
+    },
+  )
+  try {
+    expect(
+      await dmTransfers.settle({
+        attemptId: 'paused-fee',
+        fromUserId: USER_A,
+        toUserId: USER_B,
+        sats: 100,
+        rail: 'internal',
+      }),
+    ).toEqual({outcome: 'settled', fee: 'failed', notice: 'sent'})
+  } finally {
+    issuance.mockRestore()
+  }
+  const [row] = await dmTransfers.listActionable(20, 0)
+  expect(row).toMatchObject({
+    id: 'paused-fee',
+    status: 'settled',
+    noticeSent: true,
+    senderNotified: true,
+  })
+  if (!row?.feeHash || !row.feeBolt11) throw new Error('Expected saved fee invoice')
+  const notices = e2e.tg.of('sendMessage').length
+  await recoverDmTransfers()
+  expect(await dmTransfers.listActionable(20, 0)).toHaveLength(1)
+  expect((await donations.getUserStats(USER_A)).count).toBe(0)
+  e2e.ln.state.fundingSource = 'NWCWallet'
+  await backendCheck()
+  const mark = e2e.ln.requests.length
+  await recoverDmTransfers()
+  expect(
+    outgoingPaysSince(mark).map(request => Reflect.get(request.body as object, 'bolt11')),
+  ).toEqual([row.feeBolt11])
+  expect(await donations.findByPaymentHash(row.feeHash)).toMatchObject({
+    userId: USER_A,
+    amountSats: 5,
+    kind: 'percent',
+  })
+  expect(await dmTransfers.listActionable(20, 0)).toEqual([])
+  await recoverDmTransfers()
+  expect(outgoingPaysSince(mark)).toHaveLength(1)
+  expect(await donations.getUserStats(USER_A)).toMatchObject({count: 1, totalSats: 5})
+  expect(e2e.tg.of('sendMessage')).toHaveLength(notices)
+  expectPayoutsExactly(e2e.ln, {toWallet: `${USER_B} wallet`, sats: 100, times: 1})
+  expectPayoutsExactly(e2e.ln, {toWallet: 'fees wallet', sats: 5, times: 1})
+  // The only debits are the primary and its fee; owner payouts and duplicate refunds stay zero.
+  expect(e2e.ln.state.payments.filter(payment => payment.out)).toHaveLength(2)
+  expect(e2e.ln.state.payments.filter(payment => !payment.out)).toHaveLength(2)
+  expect(e2e.logs.filter(entry => String(entry.msg).includes('DM transfer fee paused'))).toEqual([
+    expect.objectContaining({level: 'info', transferId: row.id}),
+    expect.objectContaining({level: 'info', transferId: row.id}),
+  ])
 })
 
 test('the monthly donation cron pauses the charge and leaves the schedule due', async () => {

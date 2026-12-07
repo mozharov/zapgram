@@ -3,10 +3,13 @@ import {InsufficientFundsError} from '@core/errors/insufficient-funds.js'
 import {InvoiceAlreadyPaidError} from '@core/errors/invoice-already-paid.js'
 import {NWCTimeoutError} from '@core/errors/nwc-timeout.js'
 import {PaymentPendingError} from '@core/errors/payment-pending.js'
+import {SendPausedError} from '@core/errors/send-paused.js'
 import type {PayoutState} from '@core/payments/payout-state.js'
 import type {AppLogger} from '@infra/logger.js'
+import {createDonationRepository} from '@modules/donations/repository.js'
 import {createDmTransferRepository} from '@modules/tipping/dm-transfer.repository.js'
 import {createDmTransferService, type DmTransferDeps} from '@modules/tipping/dm-transfer.service.js'
+import {runDmTransferRecovery} from '@modules/tipping/jobs/recover-dm-transfers.js'
 import {createUserRepository} from '@modules/users/repository.js'
 import {createTestDb} from '@test/helpers/db.js'
 
@@ -465,6 +468,7 @@ async function worldFor(opts: {
 }) {
   const db = createTestDb()
   const users = createUserRepository(db)
+  const ledger = createDonationRepository(db)
   const invoices: Stored[] = []
   const donations: {amountSats: number; paymentHash: string}[] = []
   let seq = 0
@@ -515,8 +519,9 @@ async function worldFor(opts: {
     lookupFee: async hash => lookup(hash),
     pay: (user, bolt11, rail) => payImpl(user, bolt11, rail),
     getUser: async () => ({donationPercent: opts.donationPercent, donationScope: 'tips'}),
-    findDonation: async hash => donations.find(row => row.paymentHash === hash),
+    findDonation: hash => ledger.findByPaymentHash(hash),
     insertDonation: async input => {
+      await ledger.insertDonation({...input, kind: 'percent'})
       donations.push({amountSats: input.amountSats, paymentHash: input.paymentHash})
     },
     notify: input => notify(input),
@@ -668,7 +673,7 @@ test('a wizard losing settle to recovery reads the collected fee without warning
   expect(world.donations).toHaveLength(1)
 })
 
-test('a pending DM fee is not recorded, paid again, or mistaken for a failed primary', async () => {
+test('a pending DM fee retries the same invoice without recording or repaying the primary', async () => {
   const world = await worldFor({donationPercent: 10})
   let feeCalls = 0
   world.payImpl = async (_user, bolt11) => {
@@ -682,9 +687,78 @@ test('a pending DM fee is not recorded, paid again, or mistaken for a failed pri
   expect(await world.service.settle(send)).toMatchObject({outcome: 'settled', fee: 'failed'})
   await world.service.reconcile(send.attemptId)
   expect(world.donations).toHaveLength(0)
-  expect(feeCalls).toBe(1)
+  expect(feeCalls).toBe(2)
+  expect(world.created('fee')).toBe(1)
   expect(world.paid('user')).toHaveLength(1)
   expect(world.paid('fee')).toHaveLength(0)
+})
+
+test('recovery retries a paused DM fee after notices finish and stops after recording it', async () => {
+  const world = await worldFor({donationPercent: 10})
+  const feeInvoices: string[] = []
+  let paused = true
+  let notices = 0
+  world.notify = async () => {
+    notices += 1
+    return true
+  }
+  world.payImpl = async (_user, bolt11) => {
+    if (world.stored.find(row => row.bolt11 === bolt11)?.kind === 'fee') {
+      feeInvoices.push(bolt11)
+      if (paused) throw new SendPausedError()
+    }
+    await world.pay(bolt11)
+    return undefined
+  }
+  const recover = () =>
+    runDmTransferRecovery({
+      list: (limit, offset) => world.service.listActionable(limit, offset),
+      reconcile: id => world.service.reconcile(id),
+      log,
+    })
+
+  expect(await world.service.settle(send)).toEqual({
+    outcome: 'settled',
+    fee: 'failed',
+    notice: 'sent',
+  })
+  expect(await world.transfers.get(send.attemptId)).toMatchObject({
+    status: 'settled',
+    noticeSent: true,
+    senderNotified: true,
+    feeSkipped: false,
+  })
+  expect(await world.transfers.findOpen(send.fromUserId, send.toUserId)).toBeUndefined()
+  expect((await world.service.listActionable(20, 0)).map(row => row.id)).toEqual([send.attemptId])
+  await recover()
+  expect(world.donations).toHaveLength(0)
+  expect(feeInvoices).toHaveLength(2)
+  paused = false
+  await recover()
+  expect(await world.service.listActionable(20, 0)).toEqual([])
+  await recover()
+  // Even an explicit reconciliation of a finished row must not submit another pay.
+  await world.service.reconcile(send.attemptId)
+  expect(feeInvoices).toHaveLength(3)
+  expect(new Set(feeInvoices).size).toBe(1)
+  expect(world.created('fee')).toBe(1)
+  const [feeInvoice] = feeInvoices
+  if (!feeInvoice) throw new Error('Expected saved fee invoice')
+  expect(world.donations).toEqual([{amountSats: 3, paymentHash: feeInvoice}])
+  expect(notices).toBe(1)
+  expect(world.paid('user')).toHaveLength(1)
+  expect(world.paid('fee')).toHaveLength(1)
+  expect(world.payCalls).toBe(2)
+})
+
+test('a settled DM without an applicable fee leaves recovery after its notices finish', async () => {
+  const world = await worldFor({donationPercent: 0})
+  await world.service.settle(send)
+  expect((await world.transfers.get(send.attemptId)).feeSkipped).toBe(true)
+  expect(await world.service.listActionable(20, 0)).toEqual([])
+  expect(world.created('fee')).toBe(0)
+  expect(world.paid('fee')).toHaveLength(0)
+  expect(world.paid('user')).toHaveLength(1)
 })
 
 test('losing the fee invoice claim observes recovery payment without a false warning', async () => {

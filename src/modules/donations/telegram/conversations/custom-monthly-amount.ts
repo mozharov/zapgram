@@ -1,4 +1,4 @@
-import {SendPausedError} from '@core/errors/send-paused.js'
+import {isSendPaused} from '@core/errors/send-paused.js'
 import {advanceMonthlyNextAt, isValidDonationAmountSats} from '@core/money/donation.js'
 import {replyDonateHub} from '@modules/donations/telegram/reply-hub.js'
 import {captureBotEvent} from '@telegram/analytics.js'
@@ -223,7 +223,7 @@ export async function customMonthlyAmount(conversation: BotConversation, ctx: Co
       }),
     )
     // The row is already saved, so the cron retries after the backend can pay again.
-    const paused = result.error instanceof SendPausedError
+    const paused = isSendPaused(result.error)
     await ctx.reply(
       ctx.t(paused ? 'donate.monthly-paused' : 'donate.monthly-enable-failed', {
         sats,
