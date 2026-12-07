@@ -32,7 +32,11 @@ test('0031 conservatively treats legacy fees as attempted and preserves their in
         fee_hash, fee_bolt11, notice_sent, sender_notified) VALUES
         ('legacy', 1, 2, 21, 'settled', 'settled', 'fee-hash', 'fee-bolt11', 1, 1);`)
     const before = sqlite.query('SELECT * FROM dm_transfers').get() as Record<string, unknown>
-    sqlite.exec(read('0031_dm_fee_recovery.sql'))
+    // bun:sqlite 1.3 (CI) can no-op a multi-statement exec when `-->` sits on the same line as `;`.
+    for (const statement of read('0031_dm_fee_recovery.sql').split('--> statement-breakpoint')) {
+      const sql = statement.trim()
+      if (sql) sqlite.exec(sql)
+    }
     expect(sqlite.query('SELECT * FROM dm_transfers').get()).toEqual({
       ...before,
       fee_amount_sats: null,
