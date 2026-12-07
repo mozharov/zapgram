@@ -49,6 +49,7 @@ function expectOnlyAnonymousJoinEvent(events: RecordedCapture[]) {
     'ZapGram',
     'zap_gram_bot',
     'chat_admin',
+    'other_bot',
     'secretInviteHash',
   ]) {
     expect(text).not.toContain(secret)
@@ -136,6 +137,49 @@ test('a join by invite link reports the link name and creator, never the URL', a
   // The link must not reach the logs either.
   expect(JSON.stringify(e2e.logs)).not.toContain('secretInviteHash')
   expectNoErrors(e2e.logs)
+})
+
+test('another bot approving is recorded with that bot id, not from=bot', async () => {
+  await activeChat()
+  const events = recordPosthog(e2e)
+  const otherBotId = 700
+
+  await e2e.send(
+    chatMember('supergroup', {
+      actor: {id: otherBotId, is_bot: true, username: 'other_bot'},
+      viaJoinRequest: true,
+    }),
+  )
+
+  expect(events).toHaveLength(1)
+  expect(events[0]?.properties).toMatchObject({from: otherBotId, via_join_request: true})
+  expect(events[0]?.properties?.from).not.toBe('bot')
+  expectOnlyAnonymousJoinEvent(events)
+})
+
+test('an invite link that requires approval is recorded as a join request', async () => {
+  await activeChat()
+  const events = recordPosthog(e2e)
+
+  await e2e.send(
+    chatMember('supergroup', {
+      actor: {id: ADMIN_ID},
+      inviteLink: {
+        name: 'Waitlist',
+        creatorId: ADMIN_ID,
+        url: INVITE_URL,
+        createsJoinRequest: true,
+      },
+    }),
+  )
+
+  expect(events[0]?.properties).toMatchObject({
+    from: ADMIN_ID,
+    via_join_request: true,
+    invite_link_name: 'Waitlist',
+    invite_link_creator_id: ADMIN_ID,
+  })
+  expectOnlyAnonymousJoinEvent(events)
 })
 
 test('a channel join is recorded', async () => {

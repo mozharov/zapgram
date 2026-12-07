@@ -161,4 +161,45 @@ describe('chatMemberJoinedProperties', () => {
     }
     expect(Object.keys(props).some(key => key.startsWith('$'))).toBe(false)
   })
+
+  test('another bot, including Group Anonymous Bot, keeps its Telegram id', () => {
+    const otherBot: User = {id: 700, is_bot: true, first_name: 'Other', username: 'other_bot'}
+    const anonymousAdmin: User = {
+      id: 1087968824,
+      is_bot: true,
+      first_name: 'Group',
+      username: 'GroupAnonymousBot',
+    }
+    expect(
+      chatMemberJoinedProperties(update({from: otherBot, via_join_request: true}), {
+        botId: BOT_ID,
+        paidThroughBot: false,
+      }).from,
+    ).toBe(700)
+    expect(
+      chatMemberJoinedProperties(update({from: anonymousAdmin, via_join_request: true}), {
+        botId: BOT_ID,
+        paidThroughBot: false,
+      }).from,
+    ).toBe(1087968824)
+  })
+
+  test('an invite link that requires approval counts as a join request', () => {
+    const props = chatMemberJoinedProperties(
+      update({
+        from: admin,
+        invite_link: {
+          invite_link: 'https://t.me/+x',
+          creator: admin,
+          creates_join_request: true,
+          is_primary: false,
+          is_revoked: false,
+          name: 'Waitlist',
+        },
+      }),
+      {botId: BOT_ID, paidThroughBot: false},
+    )
+    expect(props.via_join_request).toBe(true)
+    expect(props.from).toBe(ADMIN_ID)
+  })
 })

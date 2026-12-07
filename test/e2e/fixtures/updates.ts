@@ -251,7 +251,7 @@ type ChatMemberOptions = CommonOptions & {
   old?: MemberState
   next?: MemberState
   viaJoinRequest?: boolean
-  inviteLink?: {name?: string; creatorId: number; url?: string}
+  inviteLink?: {name?: string; creatorId: number; url?: string; createsJoinRequest?: boolean}
 }
 
 /** `chat_member`: someone's status in a chat changed (opt-in via `allowed_updates`). */
@@ -278,7 +278,7 @@ export function chatMember(
             invite_link: {
               invite_link: invite.url ?? 'https://t.me/+secretInviteHash',
               creator: privateUser({id: invite.creatorId, first_name: 'Link Creator'}),
-              creates_join_request: false,
+              creates_join_request: invite.createsJoinRequest ?? false,
               is_primary: false,
               is_revoked: false,
               ...(invite.name ? {name: invite.name} : {}),

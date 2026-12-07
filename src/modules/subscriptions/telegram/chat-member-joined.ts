@@ -37,10 +37,12 @@ export function chatMemberJoinedProperties(
   return {
     chat_id: update.chat.id,
     chat_type: update.chat.type,
-    // The actor: "bot" when ZapGram approved after payment, otherwise the admin's Telegram id
-    // (or the member's own id for a direct join).
-    from: from.id === deps.botId || from.is_bot ? 'bot' : from.id,
-    via_join_request: update.via_join_request ?? false,
+    // "bot" only for this bot (payment approval). Other bots, including Telegram's
+    // Group Anonymous Bot, keep their Telegram id so they are not attributed to ZapGram.
+    from: from.id === deps.botId ? 'bot' : from.id,
+    // Telegram sets via_join_request only for a direct request with no invite link.
+    // A request created by a link is signaled on the link itself.
+    via_join_request: Boolean(update.via_join_request) || Boolean(invite?.creates_join_request),
     new_status: update.new_chat_member.status,
     paid_through_bot: deps.paidThroughBot,
     ...(invite?.name ? {invite_link_name: invite.name} : {}),
