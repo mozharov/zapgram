@@ -489,7 +489,7 @@ export const scenarioCoverage = {
     commands: [],
     updates: ['message', 'callback_query'],
     writes: ['users.insert'],
-    jobs: [],
+    jobs: ['check-backend-funding-source'],
     errors: ['send_paused'],
   },
   wallet: {

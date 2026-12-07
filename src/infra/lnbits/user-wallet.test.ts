@@ -33,6 +33,7 @@ for (const status of ['pending', 'failed', 'unexpected', undefined]) {
   test(`a 201 ${status ?? 'missing status'} is unknown and keeps the liquidity spent`, async () => {
     const hold = {msat: 21_000, generation: 1, paymentHash: 'hash', walletId: 'wallet'}
     const guard = {
+      check: mock(async () => undefined),
       assertCanPay: mock(async () => hold),
       settle: mock(async () => {}),
       release: mock(async () => {}),

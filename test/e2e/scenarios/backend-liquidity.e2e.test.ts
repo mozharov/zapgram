@@ -1,6 +1,8 @@
-import {afterEach, beforeEach, expect, test} from 'bun:test'
+import {afterEach, beforeEach, expect, spyOn, test} from 'bun:test'
 import {createHash} from 'node:crypto'
 import {SendPausedError} from '@core/errors/send-paused.js'
+import {BACKEND_FUNDING_SOURCE_STATE} from '@infra/lnbits/outgoing-liquidity.js'
+import {getJobDefinitions} from '@jobs/scheduler.js'
 import {processMonthlyDonations} from '@modules/donations/jobs/process-monthly-donations.js'
 import {
   donateAmountRoute,
@@ -10,6 +12,7 @@ import {
 } from '@telegram/callback-data.js'
 import {translate} from '@telegram/i18n/i18n.js'
 import {encode, toWords} from 'bech32'
+import {PostHog} from 'posthog-node'
 import {expectPayoutsExactly} from '../asserts.js'
 import {mintInvoice} from '../fakes/bolt11.js'
 import {CHAT_GROUP, OWNER, USER_A, USER_B} from '../fixtures/ids.js'
@@ -24,7 +27,8 @@ export const COVERS = scenarioCoverage['backend-liquidity']
 /**
  * Only an external BOLT11 needs funding-source liquidity. Invoices this LNbits issued
  * (tips, donations, renewals, settlement) are internal ledger moves and still pay when
- * the backend balance is zero. A failed status read does not pause either.
+ * the backend balance is zero. A failed status read does not pause either. A confirmed
+ * source outage pauses all LNbits pays, including internal transfers.
  */
 
 let e2e: E2E
@@ -86,7 +90,9 @@ test('a failed balance check does not pause an external payment', async () => {
 
   expect(String(e2e.tg.last('editMessageText')?.text)).toMatch(/Invoice paid/)
   expect(outgoingPaysSince(mark)).toHaveLength(1)
-  expect(messageTexts().some(text => text.includes('temporarily paused'))).toBe(false)
+  expect(messageTexts().some(text => text.includes(translate('error.send-paused', 'en')))).toBe(
+    false,
+  )
   const noted = e2e.logs.filter(entry =>
     String(entry.msg).includes('Backend liquidity check failed'),
   )
@@ -124,7 +130,7 @@ test('the pause copy is Russian when the sender is Russian', async () => {
   expect(outgoingPaysSince(0)).toEqual([])
 })
 
-test('an internal tip does not wait for a hung funding-source status', async () => {
+test('an internal tip fails open after a bounded funding-source status timeout', async () => {
   await seedUser(e2e, {
     id: USER_A,
     username: 'user_a',
@@ -140,7 +146,7 @@ test('an internal tip does not wait for a hung funding-source status', async () 
   await e2e.send(groupText('/tip 21 @user_b'))
 
   expect(Date.now() - started).toBeLessThan(4_000)
-  expect(pathsSince(mark)).not.toContain('GET /api/v1/status')
+  expect(pathsSince(mark)).toContain('GET /api/v1/status')
   expect(
     e2e.tg.of('sendMessage').some(call => /sent 21 sats to @user_b/.test(String(call.text))),
   ).toBe(true)
@@ -161,7 +167,9 @@ test('a group tip still pays when the backend balance is zero', async () => {
 
   await e2e.send(groupText('/tip 21 @user_b'))
 
-  expect(messageTexts().some(text => text.includes('temporarily paused'))).toBe(false)
+  expect(messageTexts().some(text => text.includes(translate('error.send-paused', 'en')))).toBe(
+    false,
+  )
   expect(
     e2e.tg.of('sendMessage').some(call => /sent 21 sats to @user_b/.test(String(call.text))),
   ).toBe(true)
@@ -228,7 +236,9 @@ test('a donation, a renewal, and a settlement still pay when the backend balance
   expect(outgoingPaysSince(settleMark)).toHaveLength(2)
   expect(pathsSince(settleMark).some(path => path.includes('/payments/all/paginated'))).toBe(false)
   expect(pathsSince(settleMark).some(path => path === 'GET /api/v1/wallet')).toBe(false)
-  expect(messageTexts().some(text => text.includes('temporarily paused'))).toBe(false)
+  expect(messageTexts().some(text => text.includes(translate('error.send-paused', 'en')))).toBe(
+    false,
+  )
 })
 
 test('the master wallet pay is paused without calling pay when the backend is empty', async () => {
@@ -242,18 +252,18 @@ test('the master wallet pay is paused without calling pay when the backend is em
   expect(outgoingPaysSince(mark)).toEqual([])
 })
 
-test('a funding-source error does not pause an external payment', async () => {
+test('a funding-source error pauses an external payment', async () => {
   credit(USER_A, 1000)
   e2e.ln.state.fundingSourceBalanceMsat = 0
   e2e.ln.state.fundingSourceError = 'nwc down'
-  const invoice = mintInvoice({sats: 40, description: 'error ignored'})
+  const invoice = mintInvoice({sats: 40, description: 'source unavailable'})
   const mark = e2e.ln.requests.length
 
   await e2e.send(privateText(invoice.bolt11))
   await e2e.send(pressWallet('internal', requiredPromptMessageId()))
 
-  expect(String(e2e.tg.last('editMessageText')?.text)).toMatch(/Invoice paid/)
-  expect(outgoingPaysSince(mark)).toHaveLength(1)
+  expect(messageTexts()).toContain(translate('error.send-paused', 'en'))
+  expect(outgoingPaysSince(mark)).toEqual([])
   expect(JSON.stringify(e2e.logs)).not.toContain('nwc down')
 })
 
@@ -269,7 +279,9 @@ test('a non-admin status body does not pause payments even when the stored balan
 
   expect(String(e2e.tg.last('editMessageText')?.text)).toMatch(/Invoice paid/)
   expect(outgoingPaysSince(mark)).toHaveLength(1)
-  expect(messageTexts().some(text => text.includes('temporarily paused'))).toBe(false)
+  expect(messageTexts().some(text => text.includes(translate('error.send-paused', 'en')))).toBe(
+    false,
+  )
 })
 
 test('enabling a monthly donation while sends are paused keeps the subscription on', async () => {
@@ -415,7 +427,9 @@ test('settlement pays the owner and the fee once, and a duplicate refunds once',
   expectPayoutsExactly(e2e.ln, {toWallet: `${OWNER} wallet`, sats: 950, times: 1})
   expectPayoutsExactly(e2e.ln, {toWallet: 'fees wallet', sats: 50, times: 1})
   expectPayoutsExactly(e2e.ln, {toWallet: `${USER_A} wallet`, sats: 1000, times: 1})
-  expect(messageTexts().some(text => text.includes('temporarily paused'))).toBe(false)
+  expect(messageTexts().some(text => text.includes(translate('error.send-paused', 'en')))).toBe(
+    false,
+  )
 })
 
 test('startup names a zero balance with an empty error and still pauses external sends', async () => {
@@ -464,6 +478,9 @@ test('a missing bearer is logged once and an internal tip does not warn again', 
   await e2e.dispose()
   e2e = await createE2E({
     env: {LOG_LEVEL: 'info', LNBITS_BEARER_TOKEN: ''},
+    prepareLn(ln) {
+      ln.state.fundingSource = 'VoidWallet'
+    },
   })
   await seedUser(e2e, {id: USER_A, username: 'user_a', firstName: 'User A', donationPercent: 0})
   await seedUser(e2e, {id: USER_B, username: 'user_b', firstName: 'User B'})
@@ -506,7 +523,9 @@ test('BACKEND_LIQUIDITY_GUARD=off disables the check and lets an external send t
   await e2e.send(pressWallet('internal', requiredPromptMessageId()))
   expect(String(e2e.tg.last('editMessageText')?.text)).toMatch(/Invoice paid/)
   expect(outgoingPaysSince(mark)).toHaveLength(1)
-  expect(messageTexts().some(text => text.includes('temporarily paused'))).toBe(false)
+  expect(messageTexts().some(text => text.includes(translate('error.send-paused', 'en')))).toBe(
+    false,
+  )
 })
 
 test('the master wallet pays when the backend covers the invoice and the reserve', async () => {
@@ -578,7 +597,7 @@ test('Send pauses an external BOLT11 and an LNURL pay, and still pays an interna
   expect(outgoingPaysSince(usernameMark)).toHaveLength(1)
   const fresh = screenText().slice(shownBefore)
   expect(fresh.some(text => /@user_b/.test(text) && /21/.test(text))).toBe(true)
-  expect(fresh.some(text => text.includes('temporarily paused'))).toBe(false)
+  expect(fresh.some(text => text.includes(translate('error.send-paused', 'en')))).toBe(false)
 })
 
 function startLnurlServer(): {lnurl: string; stop: () => void} {
@@ -678,4 +697,134 @@ function pathsSince(mark: number): string[] {
 
 function messageTexts(): string[] {
   return e2e.tg.of('sendMessage').map(call => String(call.text))
+}
+
+test('startup VoidWallet is down despite health 200; all LNbits pays pause and recovery is automatic', async () => {
+  await e2e.dispose()
+  const events: Array<{event: string; properties?: unknown}> = []
+  const capture = spyOn(PostHog.prototype, 'capture').mockImplementation(event => {
+    events.push(event)
+  })
+  try {
+    e2e = await createE2E({
+      env: {
+        LOG_LEVEL: 'info',
+        POSTHOG_PROJECT_TOKEN: 'e2e-token',
+        POSTHOG_HOST: 'http://127.0.0.1:9',
+      },
+      prepareLn(ln) {
+        ln.state.fundingSource = 'VoidWallet'
+        ln.state.fundingSourceBalanceMsat = 0
+      },
+    })
+    await seedUser(e2e, {id: USER_A, username: 'user_a', donationPercent: 0})
+    await seedUser(e2e, {id: USER_B, username: 'user_b'})
+    await seedUser(e2e, {id: OWNER, username: 'owner'})
+    credit(USER_A, 1000)
+    expect(e2e.logs.find(entry => entry.msg === 'Funding source liquidity check')).toMatchObject({
+      liquidityMode: 'down',
+      reason: 'void_wallet',
+    })
+    expect(e2e.logs.some(entry => String(entry.msg).includes('balance is 0'))).toBe(false)
+    expect(await e2e.container.masterWallet.checkStatus()).toHaveProperty('up_time')
+    const invoice = mintInvoice({sats: 21, description: 'void source'})
+    const before = await snapshot(e2e)
+    const mark = e2e.ln.requests.length
+    await e2e.send(privateText(invoice.bolt11))
+    await e2e.send(pressWallet('internal', requiredPromptMessageId()))
+    expect(messageTexts()).toContain(translate('error.send-paused', 'en'))
+    await e2e.send(groupText('/tip 21 @user_b'))
+    expect(
+      e2e.tg.of('sendMessage').some(call => String(call.text).includes('temporarily unavailable')),
+    ).toBe(true)
+    const donation = await e2e.container.donationPay.payDonation({
+      userId: USER_A,
+      amountSats: 21,
+      kind: 'one_shot',
+      rail: 'internal',
+    })
+    expect(donation.status).toBe('failed')
+    if (donation.status === 'failed') expect(donation.error).toBeInstanceOf(SendPausedError)
+    await expect(
+      e2e.container.masterWallet.payInvoice(invoice.bolt11, {knownInternal: true}),
+    ).rejects.toBeInstanceOf(SendPausedError)
+    expect(outgoingPaysSince(mark)).toEqual([])
+    expect((await snapshot(e2e)).lnbits.wallets).toEqual(before.lnbits.wallets)
+    await backendCheck()
+    await backendCheck()
+    expect(sourceEvents(events)).toEqual([{state: 'down', reason: 'void_wallet'}])
+    e2e.ln.state.fundingSource = 'NWCWallet'
+    e2e.ln.state.fundingSourceBalanceMsat = 100_000_000
+    await backendCheck()
+    await backendCheck()
+    await e2e.send(privateText(invoice.bolt11))
+    await e2e.send(pressWallet('internal', requiredPromptMessageId()))
+    expect(String(e2e.tg.last('editMessageText')?.text)).toMatch(/Invoice paid/)
+    expect(outgoingPaysSince(mark)).toHaveLength(1)
+    expect(sourceEvents(events)).toEqual([
+      {state: 'down', reason: 'void_wallet'},
+      {state: 'up', reason: 'ok'},
+    ])
+    expect(e2e.logs.filter(entry => entry.msg === 'LNbits funding source unavailable')).toEqual([
+      expect.objectContaining({level: 'error', reason: 'void_wallet'}),
+    ])
+    expect(e2e.logs.filter(entry => entry.msg === 'LNbits funding source recovered')).toEqual([
+      expect.objectContaining({level: 'info', reason: 'ok'}),
+    ])
+    const states = JSON.stringify(
+      events.filter(event => event.event === BACKEND_FUNDING_SOURCE_STATE),
+    )
+    expect(states).not.toContain('backend_balance_msat')
+    expect(states).not.toContain(invoice.bolt11)
+    expectNoPayoutLegs()
+  } finally {
+    await e2e.container.posthog?.shutdown()
+    capture.mockRestore()
+  }
+})
+
+test('VoidWallet appearing after a healthy payment is detected by the next scheduled check', async () => {
+  credit(USER_A, 1000)
+  await seedUser(e2e, {id: OWNER, username: 'owner'})
+  const first = mintInvoice({sats: 21, description: 'healthy source'})
+  await e2e.send(privateText(first.bolt11))
+  await e2e.send(pressWallet('internal', requiredPromptMessageId()))
+  expect(outgoingPaysSince(0)).toHaveLength(1)
+  const mark = e2e.ln.requests.length
+  e2e.ln.state.fundingSource = 'VoidWallet'
+  e2e.ln.state.fundingSourceBalanceMsat = 0
+  await backendCheck()
+  e2e.tg.reset()
+  const second = mintInvoice({sats: 21, description: 'source fell over'})
+  await e2e.send(privateText(second.bolt11))
+  await e2e.send(pressWallet('internal', requiredPromptMessageId()))
+  expect(messageTexts()).toContain(translate('error.send-paused', 'en'))
+  expect(pathsSince(mark)).toContain('GET /api/v1/status')
+  expect(outgoingPaysSince(mark)).toEqual([])
+  await backendCheck()
+  expect(e2e.logs.filter(entry => entry.msg === 'LNbits funding source unavailable')).toHaveLength(
+    1,
+  )
+  expectNoPayoutLegs()
+})
+
+async function backendCheck(): Promise<void> {
+  const job = getJobDefinitions().find(job => job.name === 'check-backend-funding-source')
+  if (!job) throw new Error('Missing backend funding-source check job')
+  await job.tick()
+}
+
+function sourceEvents(events: Array<{event: string; properties?: unknown}>): unknown[] {
+  return events
+    .filter(event => event.event === BACKEND_FUNDING_SOURCE_STATE)
+    .map(event => {
+      const {state, reason} = event.properties as {state: string; reason: string}
+      return {state, reason}
+    })
+}
+
+function expectNoPayoutLegs(): void {
+  expectPayoutsExactly(e2e.ln, {toWallet: `${OWNER} wallet`, sats: 21, times: 0})
+  expectPayoutsExactly(e2e.ln, {toWallet: 'fees', sats: 21, times: 0})
+  expectPayoutsExactly(e2e.ln, {toWallet: `${USER_A} wallet`, sats: 21, times: 0})
 }

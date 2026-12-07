@@ -13,6 +13,7 @@ import {processExpiringSubscriptions} from '@modules/subscriptions/jobs/process-
 import {recoverDmTransfers} from '@modules/tipping/jobs/recover-dm-transfers.js'
 import {CronJob} from 'cron'
 import type {PostHog} from 'posthog-node'
+import {checkBackendFundingSource} from './check-backend-funding-source.js'
 
 /** Distinct id for cron analytics — not a Telegram person. */
 export const JOB_ANALYTICS_DISTINCT_ID = 'system:cron' as const
@@ -38,6 +39,12 @@ type JobAnalytics = Pick<PostHog, 'captureException'>
 
 export function defaultJobDefinitions(): JobDefinition[] {
   return [
+    {
+      name: 'check-backend-funding-source',
+      cronTime: '*/30 * * * * *',
+      runOnInit: false,
+      tick: checkBackendFundingSource,
+    },
     {
       name: 'check-pending-invoices',
       cronTime: '0 */2 * * * *',

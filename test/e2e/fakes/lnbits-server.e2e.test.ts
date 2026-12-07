@@ -301,6 +301,7 @@ describe('fake LNbits HTTP server', () => {
       fake.state.fundingSourceError = 'backend unreachable'
       expect(await admin.readFundingSource()).toEqual({
         ok: false,
+        down: true,
         reason: 'funding_source_error',
       })
     })

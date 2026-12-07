@@ -152,7 +152,7 @@ function route({
     if (bearer !== FAKE_LNBITS_ADMIN_BEARER || !state.fundingSourceVisible) return json(status)
     return json({
       ...status,
-      funding_source: 'NWCWallet',
+      funding_source: state.fundingSource,
       funding_source_error: state.fundingSourceError,
       funding_source_balance_msat: state.fundingSourceBalanceMsat,
     })
