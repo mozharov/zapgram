@@ -70,6 +70,61 @@ function guard(input: {
 }
 
 describe('createOutgoingLiquidityGuard', () => {
+  for (const read of [
+    {ok: true, balanceMsat: 0},
+    {ok: false, down: true, reason: 'void_wallet'},
+    {ok: false, reason: 'timeout'},
+  ] satisfies BalanceRead[]) {
+    for (const knownInternal of [true, false]) {
+      test(`internal payment does not wait for a hung balance read with fresh ${JSON.stringify(read)} cache (known=${knownInternal})`, async () => {
+        let release!: (read: BalanceRead) => void
+        let started!: () => void
+        const reading = new Promise<void>(resolve => {
+          started = resolve
+        })
+        const hung = new Promise<BalanceRead>(resolve => {
+          release = resolve
+        })
+        let reads = 0
+        const liquidity = createOutgoingLiquidityGuard({
+          classifyInvoice: async () => 'internal',
+          readBalance: () => {
+            reads += 1
+            if (reads === 1) return Promise.resolve(read)
+            started()
+            return hung
+          },
+        })
+        await liquidity.check()
+        const refresh = liquidity.check({refresh: true})
+        await reading
+        try {
+          const pay = liquidity.assertCanPay({
+            bolt11: invoice.bolt11,
+            knownInternal,
+            feeReserveMsat: async () => {
+              throw new Error('must not quote internal payments')
+            },
+          })
+          // Bound the regression without leaving a hung refresh behind after a failure.
+          const result = await Promise.race([
+            pay.then(
+              () => 'allowed',
+              error => error,
+            ),
+            Bun.sleep(100).then(() => 'waiting'),
+          ])
+          if (!read.ok && read.down) expect(result).toBeInstanceOf(SendPausedError)
+          else expect(result).toBe('allowed')
+          expect(reads).toBe(2)
+        } finally {
+          release(read)
+          await refresh
+        }
+      })
+    }
+  }
+
   test('an internal invoice checks availability but ignores a healthy zero balance', async () => {
     let reads = 0
     const {pay} = guard({
@@ -706,11 +761,7 @@ test('event names stay stable', () => {
   expect(BACKEND_LIQUIDITY_CHECK_FAILED).toBe('backend_liquidity_check_failed')
 })
 
-for (const reason of [
-  'void_wallet',
-  'funding_source_error',
-  'funding_source_disconnected',
-] as const) {
+for (const reason of ['void_wallet', 'funding_source_error'] as const) {
   test(`${reason} is down even without invoice classification`, async () => {
     const mode = await probeFundingSource({
       hasBearer: true,
@@ -730,7 +781,7 @@ for (const reason of [
   })
 }
 
-test('status distinguishes VoidWallet and explicit disconnection from unreadable status', () => {
+test('status distinguishes VoidWallet from unreadable status', () => {
   expect(
     interpretFundingSourceStatus({funding_source: 'VoidWallet', funding_source_balance_msat: 0}),
   ).toEqual({ok: false, down: true, reason: 'void_wallet'})
@@ -741,11 +792,15 @@ test('status distinguishes VoidWallet and explicit disconnection from unreadable
     reason: 'void_wallet',
   })
   for (const funding_source of [null, '']) {
-    expect(interpretFundingSourceStatus({funding_source})).toEqual({
-      ok: false,
-      down: true,
-      reason: 'funding_source_disconnected',
-    })
+    for (const funding_source_balance_msat of [undefined, 0, 100_000]) {
+      expect(interpretFundingSourceStatus({funding_source, funding_source_balance_msat})).toEqual({
+        ok: false,
+        reason: 'invalid_response',
+      })
+    }
+    expect(
+      interpretFundingSourceStatus({funding_source, funding_source_error: 'unavailable'}),
+    ).toEqual({ok: false, down: true, reason: 'funding_source_error'})
   }
   expect(interpretFundingSourceStatus({server_time: 123})).toEqual({
     ok: false,

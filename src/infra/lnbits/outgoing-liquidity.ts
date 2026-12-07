@@ -32,10 +32,7 @@ export type LiquidityCheckReason =
   | 'fee_reserve'
   | 'invalid_invoice'
 
-export type FundingSourceDownReason =
-  | 'void_wallet'
-  | 'funding_source_error'
-  | 'funding_source_disconnected'
+export type FundingSourceDownReason = 'void_wallet' | 'funding_source_error'
 
 export type FundingSourceState = {state: 'down' | 'up'; reason: FundingSourceDownReason | 'ok'}
 
@@ -211,14 +208,19 @@ export function createOutgoingLiquidityGuard(deps: {
     return sum
   }
 
-  async function balance(refresh = false): Promise<BalanceRead> {
+  function freshBalance(): BalanceRead | undefined {
     const at = now()
-    if (!refresh && downRead && at - downRead.at < ttlMs) return downRead.read
-    if (!refresh && cached && at - cached.at < ttlMs)
-      return {ok: true, balanceMsat: cached.balanceMsat}
-    if (!refresh && failedRead && at - failedRead.at < failureTtlMs) {
+    if (downRead && at - downRead.at < ttlMs) return downRead.read
+    if (cached && at - cached.at < ttlMs) return {ok: true, balanceMsat: cached.balanceMsat}
+    if (failedRead && at - failedRead.at < failureTtlMs) {
       return {ok: false, reason: failedRead.reason}
     }
+    return undefined
+  }
+
+  async function balance(refresh = false): Promise<BalanceRead> {
+    const fresh = refresh ? undefined : freshBalance()
+    if (fresh) return fresh
     if (!inFlight) {
       inFlight = deps
         .readBalance()
@@ -275,7 +277,7 @@ export function createOutgoingLiquidityGuard(deps: {
     bolt11: string,
     feeReserveMsat: () => Promise<number>,
     payerWalletId: string | undefined,
-    read: BalanceRead,
+    read: Exclude<BalanceRead, {down: true}>,
   ): Promise<LiquidityHold | undefined> {
     let amountMsat: number
     let paymentHash: string
@@ -301,7 +303,6 @@ export function createOutgoingLiquidityGuard(deps: {
     }
 
     if (!read.ok) {
-      if (read.down) throw new SendPausedError({analytics: {reason: read.reason}})
       noteFailure(read.reason)
       return
     }
@@ -409,6 +410,17 @@ export function createOutgoingLiquidityGuard(deps: {
       const origin = input.knownInternal
         ? 'internal'
         : await deps.classifyInvoice(input.bolt11, input.payerWalletId)
+      // Internal pays do not reserve liquidity. A fresh status can decide availability
+      // without waiting behind an external fee quote or a forced status refresh.
+      if (origin === 'internal') {
+        const fresh = freshBalance()
+        if (fresh) {
+          if (!fresh.ok && fresh.down) {
+            throw new SendPausedError({analytics: {reason: fresh.reason}})
+          }
+          return
+        }
+      }
       return schedule(async () => {
         // Availability applies even to known internal invoices and failed classification.
         const read = await balance()

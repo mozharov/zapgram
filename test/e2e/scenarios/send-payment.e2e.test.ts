@@ -4,6 +4,7 @@ import {conversationsTable, dmTransfersTable, usersTable} from '@infra/db/schema
 import {creatingInvoice} from '@modules/invoices/telegram/conversations/creating-invoice.js'
 import {recoverDmTransfers} from '@modules/tipping/jobs/recover-dm-transfers.js'
 import {staticCallback} from '@telegram/callback-data.js'
+import {translate} from '@telegram/i18n/i18n.js'
 import {encode, toWords} from 'bech32'
 import {expectNoConversations, expectNoErrors, expectPayoutsExactly} from '../asserts.js'
 import {USER_A, USER_B} from '../fixtures/ids.js'
@@ -69,6 +70,47 @@ test('an existing user is paid only after confirm, and cancel pays nothing', asy
   expectPayoutsExactly(e2e.ln, {toWallet: 'fees', sats: 0, times: 0})
   expectLedgerBalanced(before, await snapshot(e2e))
   expectNoErrors(e2e.logs)
+})
+
+test('a VoidWallet pause releases the DM pair and a new send succeeds after recovery', async () => {
+  await seedRecipient()
+  await e2e.container.users.update(USER_A, {donationPercent: 0})
+  credit(USER_A, 1_000)
+  const before = await snapshot(e2e)
+  e2e.ln.state.fundingSource = 'VoidWallet'
+  await e2e.container.outgoingLiquidity?.check({refresh: true})
+
+  await e2e.send(privateCallback(staticCallback.sendMenu))
+  await e2e.send(privateText('@user_b'))
+  await e2e.send(privateText(String(AMOUNT)))
+  await e2e.send(confirm())
+
+  expect(joinedText()).toContain(translate('error.send-paused', 'en'))
+  expect(joinedText()).not.toContain('This confirmation is still being checked')
+  expect(outgoing()).toHaveLength(0)
+  const [paused] = await e2e.db.select().from(dmTransfersTable)
+  expect(paused).toMatchObject({phase: 'abandoned', senderNotified: true})
+  expect(await e2e.container.dmTransfers.listActionable(10, 0)).toEqual([])
+  await expectNoConversations(e2e.db)
+  expect((await snapshot(e2e)).lnbits.wallets).toEqual(before.lnbits.wallets)
+
+  e2e.ln.state.fundingSource = 'NWCWallet'
+  await e2e.container.outgoingLiquidity?.check({refresh: true})
+  replyRecipient()
+  await e2e.send(privateCallback(staticCallback.sendMenu))
+  await e2e.send(privateText('@user_b'))
+  await e2e.send(privateText(String(AMOUNT)))
+  await e2e.send(confirm())
+
+  expect(visibleHtml(e2e.tg.last('editMessageText'))).toMatch(/You sent/)
+  const rows = await e2e.db.select().from(dmTransfersTable)
+  expect(rows.map(row => row.phase).sort()).toEqual(['abandoned', 'settled'])
+  expect(outgoing()).toHaveLength(1)
+  expectPayoutsExactly(e2e.ln, {toWallet: '100002 wallet', sats: AMOUNT, times: 1})
+  expectPayoutsExactly(e2e.ln, {toWallet: 'fees', sats: 0, times: 0})
+  expectPayoutsExactly(e2e.ln, {toWallet: '100001 wallet', sats: AMOUNT, times: 0})
+  expectLedgerBalanced(before, await snapshot(e2e))
+  await expectNoConversations(e2e.db)
 })
 
 test('text on the confirm screen waits for the button and does not pay', async () => {

@@ -199,7 +199,11 @@ bun run start:dev
 
 **Запросы фич:** пользователи отправляют их из главного меню. Задай `ADMIN_TELEGRAM_IDS` (Telegram user id через запятую) — новые запросы придут в личку. Опциональные сатоши идут теми же rails, что и `/donate`. В PostHog событие `feature_requested`. Без admin id запросы всё равно пишутся в аналитику.
 
-**Исходящая ликвидность:** при заданном `LNBITS_BEARER_TOKEN` внешние BOLT11 ставятся на паузу до `POST /api/v1/payments`, если баланс funding source прочитан и его не хватает. Внутренние переводы не ставятся на паузу. Любая ошибка чтения — fail-open. `BACKEND_LIQUIDITY_GUARD=off` выключает проверку (по умолчанию `on`; ещё `true`/`false`, `1`/`0`, `yes`/`no`). Неизвестное значение пишет warning и остаётся `on`. `off` нужен, когда funding source — NWC без `get_balance`: LNbits отвечает балансом `0` и пустым `funding_source_error`, и иначе на паузе окажется каждая внешняя отправка. Старт пишет `backend_liquidity_mode`. `off` — это `mode=disabled`, `reason=guard_off`. Первое чтение ровно `0` без ошибки оставляет режим активным и ставит `reason=zero_balance`, процесс пишет warning. См. `.env.example`.
+**Исходящая ликвидность:** при admin bearer в `LNBITS_BEARER_TOKEN` и `BACKEND_LIQUIDITY_GUARD=on` подтверждённое падение funding source (`funding_source === 'VoidWallet'` или непустой `funding_source_error`) ставит на паузу все LNbits-платежи, включая внутренние переводы, до `POST /api/v1/payments`. Если источник исправен, но баланса не хватает, на паузе только внешние BOLT11; внутренние переводы доступны. Нечитаемый статус (включая ошибки HTTP/чтения или отсутствующий/некорректный баланс) остаётся fail-open, в том числе после падения.
+
+Cron `check-backend-funding-source` проверяет статус каждые 30 секунд. Переходы в падение и подтверждённое восстановление отправляют `backend_funding_source_state`; нечитаемый статус не считается восстановлением. Детект требует admin bearer и включённого guard. `BACKEND_LIQUIDITY_GUARD=off` выключает и детект, и проверки платежей (по умолчанию `on`; ещё `true`/`false`, `1`/`0`, `yes`/`no`). Неизвестное значение пишет warning и остаётся `on`.
+
+`off` нужен, когда funding source — NWC без `get_balance`: LNbits отвечает балансом `0` и пустым `funding_source_error`, и иначе на паузе окажется каждая внешняя отправка. Старт пишет `backend_liquidity_mode`. `off` — это `mode=disabled`, `reason=guard_off`. Первое чтение ровно `0` без ошибки оставляет режим активным и ставит `reason=zero_balance`, процесс пишет warning. См. `.env.example`.
 
 ### On-chain оплата (self-host / ops)
 

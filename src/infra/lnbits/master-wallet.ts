@@ -285,12 +285,12 @@ export function interpretFundingSourceStatus(body: unknown): BalanceRead {
   if (record.funding_source === 'VoidWallet') {
     return {ok: false, down: true, reason: 'void_wallet'}
   }
-  if (record.funding_source === null || record.funding_source === '') {
-    return {ok: false, down: true, reason: 'funding_source_disconnected'}
-  }
   const error = record.funding_source_error
   if (error !== undefined && error !== null && error !== '') {
     return {ok: false, down: true, reason: 'funding_source_error'}
+  }
+  if (record.funding_source === null || record.funding_source === '') {
+    return {ok: false, reason: 'invalid_response'}
   }
   const balance = record.funding_source_balance_msat
   if (typeof balance !== 'number' || !Number.isSafeInteger(balance) || balance < 0) {

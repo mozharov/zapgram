@@ -1,5 +1,6 @@
 import {InsufficientFundsError} from '@core/errors/insufficient-funds.js'
 import {InvoiceAlreadyPaidError} from '@core/errors/invoice-already-paid.js'
+import {SendPausedError} from '@core/errors/send-paused.js'
 import {computeDonationSats, type DonationScope, shouldApplyDonation} from '@core/money/donation.js'
 import type {PayoutState} from '@core/payments/payout-state.js'
 import type {DmTransfer} from '@infra/db/types.js'
@@ -41,7 +42,8 @@ export type DmTransferDeps = {
   lookupFee: (hash: string) => Promise<PayoutState>
   /**
    * Pays a bolt11 from the sender. The recipient invoice was just created on this
-   * LNbits, so that pay passes `knownInternal` and skips the funding-source guard.
+   * LNbits, so that pay passes `knownInternal` and skips classification and balance
+   * checks, but still checks funding-source availability.
    * The fee invoice does not: it is classified like any other outgoing pay.
    */
   pay: (
@@ -218,6 +220,11 @@ export function createDmTransferService(deps: DmTransferDeps) {
       if (row.invoiceHash) await lookupQuiet(row.toUserId, row.invoiceHash)
       return {status: 'paid', settledNow: await settleMark(row.id)}
     } catch (error) {
+      if (error instanceof SendPausedError) {
+        // The guard refused before POST /api/v1/payments; no debit can have landed.
+        await deps.transfers.abandonIfPhase(row.id, 'pay_unknown', true)
+        throw error
+      }
       if (error instanceof InvoiceAlreadyPaidError) {
         if (row.rail === 'nwc') return observePay(row)
         await deps.transfers.markProviderAccepted(row.id, undefined)
@@ -326,6 +333,10 @@ export function createDmTransferService(deps: DmTransferDeps) {
           payment_kind: 'tip',
         })
         return 'skipped'
+      }
+      if (error instanceof SendPausedError) {
+        deps.log.info({transferId: row.id}, 'DM transfer fee paused; keeping for recovery')
+        return 'failed'
       }
       captureUserException(deps.posthog, error, input.fromUserId, {
         feature: 'donations',

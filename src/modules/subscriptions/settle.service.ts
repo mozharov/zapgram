@@ -1,3 +1,4 @@
+import {SendPausedError} from '@core/errors/send-paused.js'
 import {computeSubscriptionFee} from '@core/money/fee.js'
 import {formatUsdSuffix, satsToUsd} from '@core/money/usd.js'
 import {classifyPayoutLookup, type PayoutState} from '@core/payments/payout-state.js'
@@ -289,7 +290,11 @@ export function createSettleService(deps: SettleServiceDeps): SettleService {
       try {
         payout = await distributeOnce(payment, chat.ownerId)
       } catch (error) {
-        deps.log.error({error}, 'Failed to distribute subscription payment.')
+        if (error instanceof SendPausedError) {
+          deps.log.info({paymentId: payment.id}, 'Subscription payout paused; keeping for retry.')
+        } else {
+          deps.log.error({error}, 'Failed to distribute subscription payment.')
+        }
         return 'kept'
       }
 
@@ -406,6 +411,10 @@ export function createSettleService(deps: SettleServiceDeps): SettleService {
       )
       return 'settled'
     } catch (error) {
+      if (error instanceof SendPausedError) {
+        deps.log.info({paymentId: payment.id}, 'Duplicate refund paused; keeping for retry.')
+        return 'kept'
+      }
       deps.log.error(
         {error, paymentHash: payment.paymentHash},
         'Error refunding duplicate subscription payment.',
