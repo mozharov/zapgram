@@ -1,6 +1,7 @@
 import {afterEach, beforeEach, expect, spyOn, test} from 'bun:test'
 import {createHash} from 'node:crypto'
 import {SendPausedError} from '@core/errors/send-paused.js'
+import {dmTransfersTable} from '@infra/db/schema.js'
 import {BACKEND_FUNDING_SOURCE_STATE} from '@infra/lnbits/outgoing-liquidity.js'
 import {getJobDefinitions} from '@jobs/scheduler.js'
 import {processMonthlyDonations} from '@modules/donations/jobs/process-monthly-donations.js'
@@ -459,6 +460,56 @@ test('DM recovery pays the saved paused fee once after both notices finish', asy
     expect.objectContaining({level: 'info', transferId: row.id}),
     expect.objectContaining({level: 'info', transferId: row.id}),
   ])
+})
+
+test('DM recovery sends a newer notice before looking up an old in-flight fee', async () => {
+  await seedUser(e2e, {id: USER_B, username: 'user_b'})
+  const {db, masterWallet, dmTransfers} = e2e.container
+  const invoice = await masterWallet.createFeeCollectionInvoice(5)
+  const base = {
+    fromUserId: USER_A,
+    toUserId: USER_B,
+    sats: 100,
+    status: 'settled' as const,
+    phase: 'settled' as const,
+    senderNotified: true,
+  }
+  await db.insert(dmTransfersTable).values([
+    {
+      ...base,
+      id: 'old-in-flight-fee',
+      createdAt: new Date(Date.now() - 60_000),
+      noticeSent: true,
+      feeHash: invoice.payment_hash,
+      feeBolt11: invoice.bolt11,
+      feeAmountSats: 5,
+      feePayAttempted: true,
+    },
+    {...base, id: 'new-notice', feeSkipped: true},
+  ])
+  expect((await dmTransfers.listActionable(1, 0)).map(row => row.id)).toEqual(['new-notice'])
+  const mark = e2e.ln.requests.length
+  const noticesBefore = e2e.tg.of('sendMessage').length
+  // Keep the real lookup; observe that delivery already happened when fee recovery starts.
+  const lookup = masterWallet.lookupFeePayment.bind(masterWallet)
+  const lookupSpy = spyOn(masterWallet, 'lookupFeePayment').mockImplementation(async hash => {
+    expect(e2e.tg.of('sendMessage')).toHaveLength(noticesBefore + 1)
+    return lookup(hash)
+  })
+  try {
+    await recoverDmTransfers()
+    await recoverDmTransfers()
+  } finally {
+    lookupSpy.mockRestore()
+  }
+  expect(e2e.tg.of('sendMessage')).toHaveLength(noticesBefore + 1)
+  expect((await dmTransfers.listActionable(20, 0)).map(row => row.id)).toEqual([
+    'old-in-flight-fee',
+  ])
+  expect(outgoingPaysSince(mark)).toEqual([])
+  expectPayoutsExactly(e2e.ln, {toWallet: `${USER_B} wallet`, sats: 100, times: 0})
+  expectPayoutsExactly(e2e.ln, {toWallet: 'fees wallet', sats: 5, times: 0})
+  expect(e2e.ln.state.payments.filter(payment => payment.out)).toHaveLength(0)
 })
 
 test('the monthly donation cron pauses the charge and leaves the schedule due', async () => {

@@ -1,9 +1,13 @@
 import {InsufficientFundsError} from '@core/errors/insufficient-funds.js'
 import {InvoiceAlreadyPaidError} from '@core/errors/invoice-already-paid.js'
+import {InvoiceParsingError} from '@core/errors/invoice-parsing.js'
+import {NWCPaymentFailedError} from '@core/errors/nwc-payment-failed.js'
 import {SendPausedError} from '@core/errors/send-paused.js'
+import {decodeInvoice} from '@core/lightning/decode-invoice.js'
 import {computeDonationSats, type DonationScope, shouldApplyDonation} from '@core/money/donation.js'
 import type {PayoutState} from '@core/payments/payout-state.js'
 import type {DmTransfer} from '@infra/db/types.js'
+import {payLeftBackendUnspent} from '@infra/lnbits/outgoing-liquidity.js'
 import type {AppLogger} from '@infra/logger.js'
 import {type CaptureClient, captureUserEvent, captureUserException} from '@infra/posthog.js'
 import type {DmTransferRepository} from './dm-transfer.repository.js'
@@ -16,6 +20,9 @@ export const INVOICE_GRACE_MS = 2 * 60_000
 export const PAY_REVIEW_MS = 24 * 60 * 60_000
 /** Failed recipient notices stop after this many tries. A 403 stops on the first. */
 export const NOTICE_ATTEMPT_LIMIT = 8
+/** Only definitively failed fees may be paid again; pauses do not consume this budget. */
+export const FEE_PAY_ATTEMPT_LIMIT = 3
+const FEE_PAY_LEASE_MS = 60_000
 
 export type DmTransferSettlement =
   | {outcome: 'settled'; fee: 'collected' | 'skipped' | 'failed'; notice: 'sent' | 'failed'}
@@ -147,13 +154,12 @@ export function createDmTransferService(deps: DmTransferDeps) {
       if (latest.status !== 'settled') return {outcome: 'in_flight'}
     }
 
-    const fee = await settleFee(input, !wonSettle).catch(error => {
-      deps.log.error({error, fromUserId: input.fromUserId}, 'DM transfer fee failed')
-      return 'failed' as const
-    })
-
     const notice = await settleNotice(input).catch(error => {
       deps.log.error({error, toUserId: input.toUserId}, 'DM transfer notice failed')
+      return 'failed' as const
+    })
+    const fee = await settleFee(input, !wonSettle).catch(error => {
+      deps.log.error({error, fromUserId: input.fromUserId}, 'DM transfer fee failed')
       return 'failed' as const
     })
     deps.log.info(
@@ -288,39 +294,56 @@ export function createDmTransferService(deps: DmTransferDeps) {
     },
     observeOnly = false,
   ): Promise<'collected' | 'skipped' | 'failed'> {
-    const row = await deps.transfers.get(input.attemptId)
+    let row = await deps.transfers.get(input.attemptId)
     if (row.status !== 'settled') return 'skipped'
     if (row.feeSkipped) return 'skipped'
     if (row.feeHash && (await deps.findDonation(row.feeHash))) return 'collected'
-    const user = await deps.getUser(input.fromUserId)
-    const amountSats = computeDonationSats(row.sats, user.donationPercent)
-    if (!shouldApplyDonation(user.donationScope, 'tip') || amountSats <= 0) {
-      await deps.transfers.markFeeSkipped(input.attemptId)
-      return 'skipped'
-    }
-
-    let hash = row.feeHash
-    let bolt11 = row.feeBolt11
-    if (hash) {
-      const state = await lookupFeeQuiet(hash)
+    let amountSats: number
+    if (row.feeHash) {
+      if (!row.feeBolt11) return skipFee(row, 'missing_invoice')
+      // Old rows predate feeAmountSats. Their bolt11, never current settings, is authoritative.
+      try {
+        amountSats = row.feeAmountSats ?? decodeInvoice(row.feeBolt11).satoshi
+      } catch (error) {
+        if (error instanceof InvoiceParsingError) return skipFee(row, 'invalid_invoice')
+        throw error
+      }
+      if (!Number.isSafeInteger(amountSats) || amountSats <= 0) {
+        return skipFee(row, 'invalid_amount')
+      }
+      const state = await lookupFeeQuiet(row.feeHash)
       if (state === 'paid') {
-        await recordFee(input.fromUserId, hash, amountSats)
+        await recordFee(input.fromUserId, row.feeHash, amountSats)
         return 'collected'
       }
       if (observeOnly) return 'failed'
+      // An unpaid incoming invoice also describes an outgoing pay still in flight.
+      // Only a durable pre-POST pause (or a never-attempted invoice) permits pending retry.
+      if (state === 'unknown' || (state === 'pending' && row.feePayAttempted)) return 'failed'
+      if (row.feePayClaimExpiresAt && row.feePayClaimExpiresAt > now()) return 'failed'
+      if (row.feePayAttempts >= FEE_PAY_ATTEMPT_LIMIT) return skipFee(row, 'attempt_limit')
     } else {
       if (observeOnly) return 'skipped'
+      const user = await deps.getUser(input.fromUserId)
+      amountSats = computeDonationSats(row.sats, user.donationPercent)
+      if (!shouldApplyDonation(user.donationScope, 'tip') || amountSats <= 0) {
+        return skipFee(row, 'not_applicable')
+      }
       const invoice = await deps.createFeeInvoice(amountSats)
       const saved = await deps.transfers.saveFeeInvoice(input.attemptId, {
         hash: invoice.payment_hash,
         bolt11: invoice.bolt11,
+        amountSats,
       })
       if (!saved) return settleFee(input, true)
-      hash = saved.feeHash
-      bolt11 = saved.feeBolt11
+      row = saved
     }
 
+    const {feeHash: hash, feeBolt11: bolt11} = row
     if (!bolt11 || !hash) return 'failed'
+    const claimed = await deps.transfers.claimFeePay(row, now(), FEE_PAY_LEASE_MS)
+    if (!claimed) return settleFee(input, true)
+    let paused = false
     try {
       await deps.pay(input.fromUserId, bolt11, row.rail)
     } catch (error) {
@@ -329,7 +352,7 @@ export function createDmTransferService(deps: DmTransferDeps) {
         return 'collected'
       }
       if (error instanceof InsufficientFundsError) {
-        await deps.transfers.markFeeSkipped(input.attemptId)
+        await skipFee(row, 'no_funds')
         captureUserEvent(deps.posthog, 'donation_failed', input.fromUserId, {
           feature: 'donations',
           flow: 'percent',
@@ -341,11 +364,19 @@ export function createDmTransferService(deps: DmTransferDeps) {
         return 'skipped'
       }
       if (error instanceof SendPausedError) {
+        paused = true
         deps.log.info(
           {transferId: row.id},
           'DM transfer fee paused; recovery will retry saved invoice',
         )
         return 'failed'
+      }
+      if (
+        error instanceof InvoiceParsingError ||
+        error instanceof NWCPaymentFailedError ||
+        payLeftBackendUnspent(error)
+      ) {
+        return skipFee(row, error instanceof Error ? error.name : 'payment_refused')
       }
       captureUserException(deps.posthog, error, input.fromUserId, {
         feature: 'donations',
@@ -353,9 +384,19 @@ export function createDmTransferService(deps: DmTransferDeps) {
         amount_sats: amountSats,
       })
       return 'failed'
+    } finally {
+      // Only SendPausedError proves that no outgoing POST happened. All other outcomes
+      // retain the attempted marker, even if the process dies before recording the ledger.
+      await deps.transfers.finishFeePay(claimed, paused)
     }
     await recordFee(input.fromUserId, hash, amountSats)
     return 'collected'
+  }
+
+  async function skipFee(row: DmTransfer, reason: string): Promise<'skipped'> {
+    await deps.transfers.markFeeSkipped(row.id)
+    deps.log.info({transferId: row.id, reason}, 'DM transfer fee skipped')
+    return 'skipped'
   }
 
   async function lookupFeeQuiet(hash: string): Promise<PayoutState | 'unknown'> {
@@ -477,10 +518,6 @@ export function createDmTransferService(deps: DmTransferDeps) {
     return 'in_flight'
   }
 
-  /**
-   * Fee, then the recipient notice. `in_flight` means the notice is still due, so
-   * recovery does not treat the row as gone and can read the rows after it.
-   */
   async function abandon(
     row: DmTransfer,
     expected: 'reserved' | 'invoice_saved' | 'pay_unknown' | 'needs_review',
@@ -512,21 +549,21 @@ export function createDmTransferService(deps: DmTransferDeps) {
 
   async function finishSettled(row: DmTransfer): Promise<'settled' | 'in_flight'> {
     await tellSender(row, 'settled')
-    await settleFee({attemptId: row.id, fromUserId: row.fromUserId}).catch(error => {
-      deps.log.error({error, fromUserId: row.fromUserId}, 'DM transfer fee failed')
-    })
+    let notice: 'sent' | 'failed' = 'failed'
     try {
-      const notice = await settleNotice({
+      notice = await settleNotice({
         attemptId: row.id,
         toUserId: row.toUserId,
         fromUserId: row.fromUserId,
         sats: row.sats,
       })
-      return notice === 'sent' ? 'settled' : 'in_flight'
     } catch (error) {
       deps.log.error({error, transferId: row.id}, 'DM transfer notice failed')
-      return 'in_flight'
     }
+    await settleFee({attemptId: row.id, fromUserId: row.fromUserId}).catch(error => {
+      deps.log.error({error, fromUserId: row.fromUserId}, 'DM transfer fee failed')
+    })
+    return notice === 'sent' ? 'settled' : 'in_flight'
   }
 
   function ageMs(row: DmTransfer): number {

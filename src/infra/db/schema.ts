@@ -464,7 +464,13 @@ export const dmTransfersTable = sqliteTable(
     /** Fee-collection invoice, persisted before that pay. Null until a fee is attempted. */
     feeHash: text('fee_hash'),
     feeBolt11: text('fee_bolt11'),
-    /** Insufficient balance for the optional fee. Not a failure of the send. */
+    feeAmountSats: integer('fee_amount_sats', {mode: 'number'}),
+    /** Legacy invoices may already be in flight. Only a new save or a paused pay clears this. */
+    feePayAttempted: integer('fee_pay_attempted', {mode: 'boolean'}).notNull().default(true),
+    feePayAttempts: integer('fee_pay_attempts', {mode: 'number'}).notNull().default(1),
+    /** Fence concurrent pay calls, including a retryable lookup while a POST is starting. */
+    feePayClaimExpiresAt: integer('fee_pay_claim_expires_at', {mode: 'timestamp'}),
+    /** Optional fee was declined or exhausted its safe retries. Not a failure of the send. */
     feeSkipped: integer('fee_skipped', {mode: 'boolean'}).notNull().default(false),
     /** True while one worker is sending the recipient notice. Not the same as delivered. */
     noticeClaimed: integer('notice_claimed', {mode: 'boolean'}).notNull().default(false),

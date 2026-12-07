@@ -218,6 +218,13 @@
       "when": 1795449340790,
       "tag": "0030_tip_command_dedupe",
       "breakpoints": true
+    },
+    {
+      "idx": 31,
+      "version": "6",
+      "when": 1796642515635,
+      "tag": "0031_dm_fee_recovery",
+      "breakpoints": true
     }
   ]
 }

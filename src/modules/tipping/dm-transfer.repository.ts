@@ -1,7 +1,20 @@
 import type {AppDatabase} from '@infra/db/client.js'
 import {dmTransfersTable, donationsTable} from '@infra/db/schema.js'
 import type {DmTransfer} from '@infra/db/types.js'
-import {and, asc, eq, inArray, isNotNull, isNull, lt, lte, ne, notExists, or} from 'drizzle-orm'
+import {
+  and,
+  asc,
+  eq,
+  inArray,
+  isNotNull,
+  isNull,
+  lt,
+  lte,
+  ne,
+  notExists,
+  or,
+  sql,
+} from 'drizzle-orm'
 
 const OPEN_PHASES = ['pay_unknown', 'provider_accepted', 'needs_review'] as const
 
@@ -64,10 +77,16 @@ export function createDmTransferRepository(database: AppDatabase) {
       return row
     },
 
-    async saveFeeInvoice(id: string, next: DmTransferInvoice) {
+    async saveFeeInvoice(id: string, next: DmTransferInvoice & {amountSats: number}) {
       const [row] = await database
         .update(dmTransfersTable)
-        .set({feeHash: next.hash, feeBolt11: next.bolt11})
+        .set({
+          feeHash: next.hash,
+          feeBolt11: next.bolt11,
+          feeAmountSats: next.amountSats,
+          feePayAttempted: false,
+          feePayAttempts: 0,
+        })
         .where(
           and(
             eq(dmTransfersTable.id, id),
@@ -77,6 +96,46 @@ export function createDmTransferRepository(database: AppDatabase) {
         )
         .returning()
       return row
+    },
+
+    /** Persist ambiguity BEFORE pay. A crash must never turn an in-flight fee into a fresh pay. */
+    async claimFeePay(row: DmTransfer, now: Date, leaseMs: number) {
+      const [claimed] = await database
+        .update(dmTransfersTable)
+        .set({
+          feePayAttempted: true,
+          feePayAttempts: row.feePayAttempts + 1,
+          feePayClaimExpiresAt: new Date(now.getTime() + leaseMs),
+        })
+        .where(
+          and(
+            eq(dmTransfersTable.id, row.id),
+            eq(dmTransfersTable.feeSkipped, false),
+            eq(dmTransfersTable.feePayAttempted, row.feePayAttempted),
+            eq(dmTransfersTable.feePayAttempts, row.feePayAttempts),
+            or(
+              isNull(dmTransfersTable.feePayClaimExpiresAt),
+              lte(dmTransfersTable.feePayClaimExpiresAt, now),
+            ),
+          ),
+        )
+        .returning()
+      return claimed
+    },
+
+    async finishFeePay(row: DmTransfer, paused: boolean) {
+      await database
+        .update(dmTransfersTable)
+        .set({
+          feePayClaimExpiresAt: null,
+          ...(paused ? {feePayAttempted: false, feePayAttempts: row.feePayAttempts - 1} : {}),
+        })
+        .where(
+          and(
+            eq(dmTransfersTable.id, row.id),
+            eq(dmTransfersTable.feePayAttempts, row.feePayAttempts),
+          ),
+        )
     },
 
     async markPhase(
@@ -293,9 +352,16 @@ export function createDmTransferRepository(database: AppDatabase) {
           .from(dmTransfersTable)
           .limit(limit)
           .offset(offset)
-          // Pending pays come before notices. A page of blocked-recipient retries
-          // must not hide a payment whose outcome is still unknown.
-          .orderBy(asc(dmTransfersTable.status), asc(dmTransfersTable.createdAt))
+          // Pending pays first, then undelivered notices, then fee-only recovery.
+          // An old in-flight fee must not consume the bounded batch ahead of a notice.
+          .orderBy(
+            asc(dmTransfersTable.status),
+            asc(sql`case when ${dmTransfersTable.senderNotified} = 0 or
+              (${dmTransfersTable.noticeSent} = 0 and ${dmTransfersTable.noticeDropped} = 0)
+              then 0 else 1 end`),
+            asc(dmTransfersTable.createdAt),
+            asc(dmTransfersTable.id),
+          )
           .where(
             or(
               and(

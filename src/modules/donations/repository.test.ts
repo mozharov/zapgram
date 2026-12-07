@@ -290,19 +290,21 @@ test('expired monthly lease owners cannot save after another process claims the 
   )
 })
 
-test('monthly payer and paid recovery insert one ledger row and increment totals once per hash', async () => {
-  const db = createTestDb()
-  const users = createUserRepository(db)
-  const repo = createDonationRepository(db)
-  const recovery = createDonationRepository(db)
-  await users.createOrUpdate({id: 1})
-  const input = {userId: 1, amountSats: 50, kind: 'monthly' as const, paymentHash: 'same-period'}
-  const rows = await Promise.all([repo.insertDonation(input), recovery.insertDonation(input)])
-  expect(rows[0]?.id).toBe(rows[1]?.id)
-  expect(await db.select().from(donationsTable)).toHaveLength(1)
-  expect(await repo.getUserStats(1)).toMatchObject({count: 1, totalSats: 50})
-  expect(await repo.getPlatformStats()).toMatchObject({totalCount: 1, totalSats: 50})
-})
+for (const kind of ['monthly', 'percent'] as const) {
+  test(`${kind} payer and paid recovery insert one ledger row and increment totals once per hash`, async () => {
+    const db = createTestDb()
+    const users = createUserRepository(db)
+    const repo = createDonationRepository(db)
+    const recovery = createDonationRepository(db)
+    await users.createOrUpdate({id: 1})
+    const input = {userId: 1, amountSats: 50, kind, paymentHash: 'same-payment'}
+    const rows = await Promise.all([repo.insertDonation(input), recovery.insertDonation(input)])
+    expect(rows[0]?.id).toBe(rows[1]?.id)
+    expect(await db.select().from(donationsTable)).toHaveLength(1)
+    expect(await repo.getUserStats(1)).toMatchObject({count: 1, totalSats: 50})
+    expect(await repo.getPlatformStats()).toMatchObject({totalCount: 1, totalSats: 50})
+  })
+}
 
 for (const change of ['disabled', 'amount_changed', 'no_next_at', 'not_due'] as const) {
   test(`cron issuance rejects ${change} settings without claiming or rewriting the period`, async () => {
