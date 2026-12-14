@@ -38,7 +38,7 @@ export async function offerDonationAfterTip(ctx: OfferContext): Promise<void> {
   try {
     if (!(await users.claimDonationOffer(ctx.user.id))) return
     const sent = await ctx
-      .reply(ctx.t('donation-offer'), {
+      .reply(ctx.t('donation-offer', {scope: ctx.user.donationScope}), {
         receiver_user_id: receiverUserId,
         reply_markup: buildDonationOfferKeyboard(ctx.t),
       })

@@ -853,13 +853,15 @@ test('tips older than 120 seconds are silently rejected', async () => {
 
 // --- One-time offer to turn on donations after a tip ---
 
-async function seedOfferSender(opts: {donationPercent?: number; offerShown?: boolean} = {}) {
+async function seedOfferSender(
+  opts: {donationPercent?: number; offerShown?: boolean; scope?: 'tips' | 'all'} = {},
+) {
   await seedUser(e2e, {
     id: USER_A,
     username: 'user_a',
     firstName: 'User A',
     donationPercent: opts.donationPercent ?? 0,
-    donationScope: 'tips',
+    donationScope: opts.scope ?? 'tips',
     ...(opts.offerShown ? {donationOfferShownAt: new Date()} : {}),
   })
   credit(USER_A, STARTING_BALANCE_SATS)
@@ -905,6 +907,18 @@ test('a user with donations off sees the offer once after a tip, and only they s
   })
   expectTipPayouts(1)
   expectNoErrors(e2e.logs)
+})
+
+test('the offer names what the percent covers: tips only, or tips and invoice payments', async () => {
+  await seedOfferSender({scope: 'tips'})
+  await e2e.send(groupText('/tip 21 @user_b'))
+  expect(String(donationOffers()[0]?.text)).toMatch(/on top of your tips\. It never/)
+})
+
+test('an old user with scope «all» is told the percent also covers invoice payments', async () => {
+  await seedOfferSender({scope: 'all'})
+  await e2e.send(groupText('/tip 21 @user_b'))
+  expect(String(donationOffers()[0]?.text)).toMatch(/your tips and invoice payments\. It never/)
 })
 
 test('the offer is not shown again after a second tip', async () => {
