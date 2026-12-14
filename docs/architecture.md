@@ -138,6 +138,13 @@ update says nothing, so the transport line lives at `debug`
   on-chain enable-disable, NWC connect-disconnect, donation settings), money movements (invoice
   minted and paid, tip sent, join invoice minted / reused / paid, settle and payout), and every
   webhook outcome. Read-only screens rely on the per-update line alone.
+- **Slow-path timings.** `/tip` logs `Tip timings` (info) with `timings` — wall-clock ms per step
+  (`resolve_recipient_ms`, `sender_wallet_ms`, `recipient_wallet_ms`, `invoice_ms`, `pay_ms`,
+  `confirm_ms`, `donation_ms`, `notify_recipient_ms`, `total_ms`) and `since_message_s` (Telegram
+  delivery lag). A tip that fails logs `Tip did not complete` with the steps reached. The steps up
+  to the payment are also on the `tip_sent` PostHog event as `timings_ms`. A tip still running after
+  `TIP_PROGRESS_HINT_MS` tells its sender it is being sent; a second `/tip` of the same sender
+  while one is in flight is refused (`tipInFlight`) instead of debiting twice.
 - **Levels.** `error` = we are broken. `warn` = someone else is broken or a request was rejected
   (bad webhook secret, unhandled callback, unreachable user). `info` = a fact worth reconstructing
   later. `debug` = transport and timing detail.

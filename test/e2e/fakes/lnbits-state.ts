@@ -160,6 +160,7 @@ export class LnbitsState {
 
   private readonly users: FakeUser[] = []
   private readonly failures: FailureRule[] = []
+  private readonly delays: {match: FakeRequestMatch; ms: number}[] = []
   private readonly masterWallet: FakeWallet
   private readonly feeCollectionWallet: FakeWallet
   private nextUserId = 1
@@ -375,6 +376,17 @@ export class LnbitsState {
 
   failAlways(match: FakeRequestMatch, failure: FakeFailure): void {
     this.failures.push({...failure, match, once: false})
+  }
+
+  /** Hold every matching request for `ms` before answering, like a slow LNbits. */
+  delayAlways(match: FakeRequestMatch, ms: number): void {
+    this.delays.push({match, ms})
+  }
+
+  delayFor(method: string, path: string, body?: unknown): number {
+    return this.delays
+      .filter(rule => matches(rule.match, method, path, body))
+      .reduce((total, rule) => total + rule.ms, 0)
   }
 
   clearFailures(): void {

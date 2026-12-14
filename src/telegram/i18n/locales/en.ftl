@@ -544,6 +544,8 @@ wait-for-memo = <b>🔡 Enter a memo for the invoice.</b>
 
 tip = 
     .invalid-command = <b>⚠️ Invalid command usage.</b>
+    .sending = <b>⏳ Sending {$sats} sats… Don't repeat the command, the group will see a confirmation as soon as it goes through.</b>
+    .already-sending = <b>⏳ Your previous tip is still being sent. Wait for its confirmation before sending another.</b>
     .to-author-of-the-message = <b>✅ {$sender} sent {$sats} sats to the author of this message.</b>
     .to-chat-owner = <b>✅ {$sender} sent {$sats} sats to the owner of this group.</b>
     .to-user = <b>✅ {$sender} sent {$sats} {$recipient -> 

@@ -6,6 +6,8 @@ import {UserDoesNotHaveWalletError} from '@core/errors/user-does-not-have-wallet
 import type {Filter} from '@grammyjs/conversations/out/deps.node.js'
 import type {User} from '@infra/db/types.js'
 import {notifySatsReceived} from '@modules/tipping/notify-sats-received.js'
+import {createStepTimer, type StepTimer} from '@modules/tipping/step-timer.js'
+import {startEphemeralHint} from '@modules/tipping/telegram/progress-hint.js'
 import {matchTipRequest, type TipRequest} from '@modules/tipping/telegram/tip-match.js'
 import {internalTransfer} from '@modules/tipping/transfer.service.js'
 import {getOrCreateUser, getUserByUsername} from '@modules/users/repository.js'
@@ -47,7 +49,8 @@ export const tipCommand = async (ctx: Context) => {
     message_id: ctx.msg.message_id,
     date: ctx.msg.date,
   }
-  if (Math.floor(Date.now() / 1000) - ctx.msg.date > TIP_COMMAND_MAX_AGE_SECONDS) {
+  const ageSeconds = Math.floor(Date.now() / 1000) - ctx.msg.date
+  if (ageSeconds > TIP_COMMAND_MAX_AGE_SECONDS) {
     ctx.log.warn(commandMeta, 'Stale tip command skipped')
     return
   }
@@ -64,9 +67,60 @@ export const tipCommand = async (ctx: Context) => {
       return
     }
   }
+  if (sats === 0) {
+    await deleteMessageSafely(ctx)
+    return
+  }
+
+  // A second /tip typed while the first is still going is a new message, so the claim above
+  // cannot catch it. Refuse it before it reaches a wallet.
+  const release = getRuntime().tipInFlight.tryAcquire(ctx.from.id)
+  if (!release) {
+    ctx.log.info({...commandMeta, sats}, 'Tip skipped: previous tip of this sender is in flight')
+    await deleteMessageSafely(ctx)
+    await replyOnlyToSenderOrDm(ctx, ctx.t('tip.already-sending'))
+    return
+  }
+  const cancelHint = scheduleProgressHint(ctx, sats)
+  const timer = createStepTimer()
+  const timingMeta = {
+    ...commandMeta,
+    sats,
+    // Telegram delivery lag: whole seconds between the message date and this handler starting.
+    since_message_s: ageSeconds,
+  }
+  try {
+    await sendTip(ctx, {sats, username, timer, commandMeta, timingMeta, release, cancelHint})
+  } finally {
+    release()
+    cancelHint()
+  }
+}
+
+async function sendTip(
+  ctx: Context,
+  {
+    sats,
+    username,
+    timer,
+    commandMeta,
+    timingMeta,
+    release,
+    cancelHint,
+  }: {
+    sats: number
+    username: string | undefined
+    timer: StepTimer
+    commandMeta: Record<string, unknown>
+    timingMeta: Record<string, unknown>
+    release: () => void
+    cancelHint: () => void
+  },
+) {
   await deleteMessageSafely(ctx)
-  if (sats === 0) return
+  timer.step('delete_command_ms')
   await ctx.replyWithChatAction('typing').catch(() => null)
+  timer.step('chat_action_ms')
 
   let resolved: ResolvedTipRecipient
   try {
@@ -77,6 +131,7 @@ export const tipCommand = async (ctx: Context) => {
     attachErrorAnalytics(error, tipAnalyticsBase(sats, username))
     throw error
   }
+  timer.step('resolve_recipient_ms')
 
   const {user: toUser, viaPlatformBot} = resolved
   if (toUser.id === ctx.user.id) {
@@ -90,11 +145,23 @@ export const tipCommand = async (ctx: Context) => {
 
   try {
     const usedNwc = Boolean(ctx.user.nwcTips && ctx.user.nwc)
-    if (usedNwc && ctx.user.nwc) {
-      const toUserWallet = await getUserWallet(toUser.id)
-      const invoice = await toUserWallet.createInvoice({sats})
-      await ctx.user.nwc.payInvoice(invoice.bolt11)
-    } else await internalTransfer(ctx.user.id, toUser.id, sats)
+    try {
+      if (usedNwc && ctx.user.nwc) {
+        const toUserWallet = await getUserWallet(toUser.id)
+        const invoice = await toUserWallet.createInvoice({sats})
+        timer.step('recipient_invoice_ms')
+        await ctx.user.nwc.payInvoice(invoice.bolt11)
+        timer.step('nwc_pay_ms')
+      } else await internalTransfer(ctx.user.id, toUser.id, sats, timer)
+    } catch (error) {
+      ctx.log.info({...timingMeta, timings: timer.snapshot()}, 'Tip did not complete')
+      throw error
+    } finally {
+      // The money has moved or the attempt is over. Everything below is the receipt, and a new
+      // tip of this sender is legitimate again.
+      release()
+      cancelHint()
+    }
 
     ctx.log.info(
       {
@@ -122,6 +189,9 @@ export const tipCommand = async (ctx: Context) => {
         to_chat_creator: toChatCreator,
         has_reply: Boolean(toMessageId),
         via_platform_bot: viaPlatformBot,
+        since_message_s: timingMeta.since_message_s,
+        // Time per step up to the payment, so a slow tip can be traced to its stage.
+        timings_ms: timer.snapshot(),
         ...(viaPlatformBot
           ? {
               attempted_recipient_id: resolved.attemptedRecipientId ?? ctx.me.id,
@@ -133,6 +203,26 @@ export const tipCommand = async (ctx: Context) => {
       {chatId: ctx.chat.id},
     )
 
+    // Group confirmation names the intended target (the bot), not the admin wallet.
+    const publicRecipient = viaPlatformBot
+      ? ({
+          ...toUser,
+          username: ctx.me.username?.toLowerCase(),
+          firstName: ctx.me.first_name,
+        } satisfies User)
+      : toUser
+
+    // The sender is waiting on this message. Everything else (voluntary donation, the recipient's
+    // private notice with its USD rate and balance reads) goes after it, so none of it can delay
+    // the confirmation. A refused confirmation must not skip the donation, as before.
+    let confirmFailure: {error: unknown} | undefined
+    try {
+      await notifyGroupTip(ctx, publicRecipient, sats, toMessageId, toChatCreator)
+    } catch (error) {
+      confirmFailure = {error}
+    }
+    timer.step('confirm_ms')
+
     // Best-effort voluntary platform donation — after main pay; failures only notify in PM.
     await getRuntime().donationCollect.tryCollect({
       userId: ctx.user.id,
@@ -143,18 +233,12 @@ export const tipCommand = async (ctx: Context) => {
       nwcUrl: ctx.user.nwcUrl,
       user: ctx.user,
     })
+    timer.step('donation_ms')
 
-    // Group confirmation names the intended target (the bot), not the admin wallet.
-    const publicRecipient = viaPlatformBot
-      ? ({
-          ...toUser,
-          username: ctx.me.username?.toLowerCase(),
-          firstName: ctx.me.first_name,
-        } satisfies User)
-      : toUser
-
-    await notifyGroupTip(ctx, publicRecipient, sats, toMessageId, toChatCreator)
+    if (confirmFailure) throw confirmFailure.error
     await notifySatsReceived(toUser.id, sats, ctx.from.username)
+    timer.step('notify_recipient_ms')
+    ctx.log.info({...timingMeta, timings: timer.snapshot()}, 'Tip timings')
   } catch (error) {
     attachErrorAnalytics(error, {
       ...tipAnalyticsBase(sats, username),
@@ -162,6 +246,18 @@ export const tipCommand = async (ctx: Context) => {
     })
     throw error
   }
+}
+
+/**
+ * Tells the sender the tip is on its way when it is still running after TIP_PROGRESS_HINT_MS.
+ * Only the sender sees it, and it is removed when the tip ends. Returns the stop function.
+ */
+function scheduleProgressHint(ctx: Context, sats: number): () => void {
+  const {TIP_PROGRESS_HINT_MS, TEMP_MESSAGE_DELAY_MS} = getRuntime().config
+  return startEphemeralHint(ctx, ctx.t('tip.sending', {sats}), {
+    delayMs: TIP_PROGRESS_HINT_MS,
+    retryDeleteMs: TEMP_MESSAGE_DELAY_MS,
+  })
 }
 
 function tipAnalyticsBase(sats: number, username?: string) {
