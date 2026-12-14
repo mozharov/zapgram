@@ -253,11 +253,11 @@ async function sendTip(
  * Only the sender sees it, and it is removed when the tip ends. Returns the stop function.
  */
 function scheduleProgressHint(ctx: Context, sats: number): () => void {
-  return startEphemeralHint(
-    ctx,
-    ctx.t('tip.sending', {sats}),
-    getRuntime().config.TIP_PROGRESS_HINT_MS,
-  )
+  const {TIP_PROGRESS_HINT_MS, TEMP_MESSAGE_DELAY_MS} = getRuntime().config
+  return startEphemeralHint(ctx, ctx.t('tip.sending', {sats}), {
+    delayMs: TIP_PROGRESS_HINT_MS,
+    retryDeleteMs: TEMP_MESSAGE_DELAY_MS,
+  })
 }
 
 function tipAnalyticsBase(sats: number, username?: string) {
