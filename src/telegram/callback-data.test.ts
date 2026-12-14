@@ -17,6 +17,7 @@ import {
   chatsPageRoute,
   donateAmountRoute,
   donateMonthlyAmountRoute,
+  donationOfferRoute,
   donationPercentRoute,
   donationScopeRoute,
   featureFundAmountRoute,
@@ -75,6 +76,8 @@ describe('callback-data routes', () => {
         },
       },
       {route: donationPercentRoute, params: {percent: 5}},
+      {route: donationOfferRoute, params: {percent: 10}},
+      {route: donationOfferRoute, params: {percent: 'skip' as const}},
       {route: donationScopeRoute, params: {scope: 'all' as const}},
       {route: donationScopeRoute, params: {scope: 'tips' as const}},
       {route: donateAmountRoute, params: {amountSats: 1000}},
@@ -109,7 +112,7 @@ describe('callback-data routes', () => {
   })
 
   test('every parameterized route is listed in parameterizedRoutes', () => {
-    expect(parameterizedRoutes).toHaveLength(29)
+    expect(parameterizedRoutes).toHaveLength(30)
   })
 
   test('language-specific custom-message routes reject unsupported locales', () => {

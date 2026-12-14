@@ -285,7 +285,13 @@ async function seedTippers(
 ): Promise<void> {
   // The names have to match what the update fixtures report, or `attachUser` refreshes the row
   // mid-action and every delta grows a users change the test did not ask about.
-  await seedUser(e2e, {id: USER_A, username: 'user_a', firstName: 'User A'})
+  await seedUser(e2e, {
+    id: USER_A,
+    username: 'user_a',
+    firstName: 'User A',
+    // These scenarios are about recipients, not the one-time donation offer.
+    donationOfferShownAt: new Date(),
+  })
   await seedUser(e2e, {
     id: USER_B,
     username: opts.recipientUsername,

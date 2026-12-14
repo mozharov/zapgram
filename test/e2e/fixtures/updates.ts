@@ -119,6 +119,36 @@ export function groupEphemeralCommand(text: string, opts: CommonOptions = {}): T
   return update
 }
 
+/**
+ * A press on a button of an ephemeral group message (only its receiver sees it and can press):
+ * Telegram sends the callback with `message_id: 0` plus the `ephemeral_message_id`.
+ */
+export function groupEphemeralCallback(
+  data: string,
+  opts: CallbackOptions & {ephemeralMessageId?: number} = {},
+): TestUpdate {
+  const meta = nextMeta(opts)
+  const from = privateUser(opts.from)
+  return asUpdate({
+    update_id: meta.updateId,
+    reqId: meta.reqId,
+    callback_query: {
+      id: opts.callbackId ?? `callback-${meta.updateId}`,
+      chat_instance: `chat-instance-group`,
+      from,
+      data,
+      message: {
+        message_id: 0,
+        ephemeral_message_id: opts.ephemeralMessageId ?? 900,
+        date: now(),
+        text: 'E2E ephemeral callback message',
+        from: botUser,
+        chat: groupChat('supergroup', opts.chat),
+      },
+    },
+  })
+}
+
 export function groupReply(
   text: string,
   replyTo: Message | {text: string; from?: FromOverrides},

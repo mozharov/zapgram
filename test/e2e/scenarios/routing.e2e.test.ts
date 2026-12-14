@@ -464,6 +464,13 @@ const parameterizedCases: {
     db: {users: {changed: 1}},
   },
   {
+    route: 'donation-offer',
+    data: () => 'donation-offer:5',
+    methods: ['answerCallbackQuery'],
+    text: /Auto % set to 5%/,
+    db: {users: {changed: 1}},
+  },
+  {
     route: 'donation-scope',
     data: () => 'donation:scope:tips',
     methods: ['editMessageText', 'answerCallbackQuery'],
@@ -556,7 +563,7 @@ test('the tables above exercise every callback route the bot registers', () => {
     ]),
   ].sort()
 
-  expect(registry).toHaveLength(52)
+  expect(registry).toHaveLength(53)
   expect(covered).toEqual(registry)
 })
 

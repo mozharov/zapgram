@@ -432,6 +432,7 @@ describe('mergePersonProperties', () => {
         createdAt: new Date('2020-01-01T00:00:00.000Z'),
         donationPercent: 0,
         donationScope: 'all',
+        donationOfferShownAt: null,
         monthlyDonationSats: 0,
         monthlyDonationNextAt: null,
         monthlyDonationLastHash: null,

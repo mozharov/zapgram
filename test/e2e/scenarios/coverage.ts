@@ -461,7 +461,7 @@ export const scenarioCoverage = {
     errors: [],
   },
   tipping: {
-    routes: ['send-to-user'],
+    routes: ['send-to-user', 'donation-offer'],
     commands: [],
     updates: ['message', 'callback_query', 'hears'],
     writes: [

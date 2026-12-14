@@ -23,6 +23,12 @@ export type FakeTelegram = {
   lastMessageId(method: string): number | undefined
   succeeded(method: string): unknown[]
   isDeleted(chatId: number, messageId: number): boolean
+  /**
+   * When true, a send addressed to one member (`receiver_user_id`) comes back the way Telegram
+   * answers an ephemeral message: `message_id: 0` plus an `ephemeral_message_id`. Off by default so
+   * the many scenarios that only read the sent text keep their exact call lists.
+   */
+  ephemeralReplies: boolean
   reply(method: string, result: unknown): void
   fail(method: string, err: BotApiError): void
   /** Next call gets this body as-is. The message is not recorded as deleted. */
@@ -41,6 +47,7 @@ export async function startFakeTelegram(opts?: {
   const deletedIds = new Set<string>()
   let messageId = 0
   let stopped = false
+  let ephemeralReplies = false
 
   const server = Bun.serve({
     hostname: '127.0.0.1',
@@ -98,6 +105,17 @@ export async function startFakeTelegram(opts?: {
         queued?.type === 'success'
           ? queued.result
           : defaultResult(method, payload, botInfo, () => ++messageId)
+      if (
+        ephemeralReplies &&
+        method === 'sendMessage' &&
+        payload.receiver_user_id !== undefined &&
+        result &&
+        typeof result === 'object'
+      ) {
+        const sent = result as Record<string, unknown>
+        sent.ephemeral_message_id = sent.message_id
+        sent.message_id = 0
+      }
       results.push({method, result})
       return success(result)
     },
@@ -125,6 +143,12 @@ export async function startFakeTelegram(opts?: {
     /** Successful results only. A rejected edit is not in this list. */
     succeeded(method: string): unknown[] {
       return results.filter(entry => entry.method === method).map(entry => entry.result)
+    },
+    get ephemeralReplies() {
+      return ephemeralReplies
+    },
+    set ephemeralReplies(value: boolean) {
+      ephemeralReplies = value
     },
     isDeleted(chatId: number, messageId: number): boolean {
       return deletedIds.has(`${chatId}:${messageId}`)

@@ -235,6 +235,17 @@ export const donationPercentRoute = defineCallback(
   ({percent}) => `donation:percent:${percent}`,
 )
 
+/** Buttons of the one-time offer after a tip: a percent to turn on, or `skip` for «Not now». */
+export const donationOfferRoute = defineCallback(
+  'donation-offer',
+  /^donation-offer:(\d+|skip)$/,
+  match => {
+    const choice = requireGroup(match, 1, 'donation-offer')
+    return {percent: choice === 'skip' ? ('skip' as const) : parseInt(choice, 10)}
+  },
+  ({percent}) => `donation-offer:${percent}`,
+)
+
 export const donationScopeRoute = defineCallback(
   'donation-scope',
   /^donation:scope:(tips|all)$/,
@@ -333,6 +344,7 @@ export const parameterizedRoutes = [
   payLightningRoute,
   payJoinBalanceRoute,
   donationPercentRoute,
+  donationOfferRoute,
   donationScopeRoute,
   donateAmountRoute,
   donateMonthlyAmountRoute,

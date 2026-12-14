@@ -225,6 +225,13 @@
       "when": 1796642515635,
       "tag": "0031_dm_fee_recovery",
       "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "6",
+      "when": 1797237335406,
+      "tag": "0032_donation_offer_shown",
+      "breakpoints": true
     }
   ]
 }
