@@ -343,6 +343,18 @@ settings-donation = ⚡️ <b>Auto % on payments</b>
     .custom-percent-prompt = 🔤 Enter auto-donation percent (0–100).
     .invalid-percent = ⚠️ Enter an integer between 0 and 100.
 
+donation-offer = <b>⚡️ Support ZapGram?</b>
+    Your tip went through. ZapGram is free to use. If you like it, you can add a small voluntary % on top of {$scope ->
+        [tips] your tips
+       *[other] your tips and invoice payments
+    }. It never blocks a payment, and you can change or turn it off any time in /donate.
+
+    Only you see this note, and it is shown once.
+    .button-percent = {$percent}%
+    .button-skip = Not now
+    .chosen = Thank you! Auto % set to {$percent}%. Change it any time in /donate.
+    .skipped = Okay, no problem. You can turn on auto % any time in /donate.
+
 send-menu = <b>✉️ Send payment</b>
 
     Send a Lightning invoice, a Lightning address, an LNURL, or the <code>@username</code> of someone who already uses {bot-name}.

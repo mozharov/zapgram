@@ -5,6 +5,7 @@ import {ToYourselfError} from '@core/errors/to-yourself.js'
 import {UserDoesNotHaveWalletError} from '@core/errors/user-does-not-have-wallet.js'
 import type {Filter} from '@grammyjs/conversations/out/deps.node.js'
 import type {User} from '@infra/db/types.js'
+import {offerDonationAfterTip} from '@modules/donations/telegram/donation-offer.js'
 import {notifySatsReceived} from '@modules/tipping/notify-sats-received.js'
 import {createStepTimer, type StepTimer} from '@modules/tipping/step-timer.js'
 import {startEphemeralHint} from '@modules/tipping/telegram/progress-hint.js'
@@ -238,6 +239,9 @@ async function sendTip(
     if (confirmFailure) throw confirmFailure.error
     await notifySatsReceived(toUser.id, sats, ctx.from.username)
     timer.step('notify_recipient_ms')
+    // Last, so the offer can never delay the confirmation or the recipient's notice.
+    await offerDonationAfterTip(ctx)
+    timer.step('donation_offer_ms')
     ctx.log.info({...timingMeta, timings: timer.snapshot()}, 'Tip timings')
   } catch (error) {
     attachErrorAnalytics(error, {

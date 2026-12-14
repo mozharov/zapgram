@@ -238,3 +238,36 @@ for (const disabled of ['zero_sats', 'null_next_at', 'both'] as const) {
     expect(await users.updateMonthlyDonationIfDue(1, 'paid-invoice', settings, now)).toBeUndefined()
   })
 }
+
+test('the donation offer is claimed once, and only while auto-% is off', async () => {
+  const users = repo()
+  await users.createOrUpdate({id: 20, username: 'old'})
+  await users.createOrUpdate({id: 21, username: 'on', donationPercent: 5})
+
+  expect(await users.claimDonationOffer(20)).toBe(true)
+  expect(await users.claimDonationOffer(20)).toBe(false)
+  expect(await users.claimDonationOffer(21)).toBe(false)
+  expect((await users.findById(20))?.donationOfferShownAt).toBeInstanceOf(Date)
+  expect((await users.findById(21))?.donationOfferShownAt).toBeNull()
+})
+
+test('two claims at once give the offer to exactly one', async () => {
+  const users = repo()
+  await users.createOrUpdate({id: 22, username: 'racer'})
+
+  const claims = await Promise.all([users.claimDonationOffer(22), users.claimDonationOffer(22)])
+
+  expect(claims.filter(Boolean)).toHaveLength(1)
+})
+
+test('a released offer can be claimed again, and a profile refresh keeps the claim', async () => {
+  const users = repo()
+  await users.createOrUpdate({id: 23, username: 'x'})
+  await users.claimDonationOffer(23)
+  await users.getOrCreate({id: 23, username: 'renamed'})
+  expect(await users.claimDonationOffer(23)).toBe(false)
+
+  await users.releaseDonationOffer(23)
+
+  expect(await users.claimDonationOffer(23)).toBe(true)
+})

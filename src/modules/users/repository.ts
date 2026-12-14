@@ -108,6 +108,33 @@ export function createUserRepository(database: AppDatabase, options: UserReposit
         .then(rows => firstOrThrow(rows, `User ${id}`))
     },
 
+    /**
+     * Takes the one-time donation offer for a user whose auto-% is off. True for exactly one
+     * caller: the check and the write are one statement, so two tips at once cannot both show it.
+     */
+    async claimDonationOffer(id: User['id'], now = new Date()): Promise<boolean> {
+      const rows = await database
+        .update(usersTable)
+        .set({donationOfferShownAt: now})
+        .where(
+          and(
+            eq(usersTable.id, id),
+            eq(usersTable.donationPercent, 0),
+            isNull(usersTable.donationOfferShownAt),
+          ),
+        )
+        .returning({id: usersTable.id})
+      return rows.length === 1
+    },
+
+    /** The offer could not be delivered, so it has not been shown: let a later tip offer it. */
+    async releaseDonationOffer(id: User['id']): Promise<void> {
+      await database
+        .update(usersTable)
+        .set({donationOfferShownAt: null})
+        .where(eq(usersTable.id, id))
+    },
+
     /** A delayed payment result must not overwrite a period already finalized by cron. */
     async updateMonthlyDonationIfDue(
       id: User['id'],

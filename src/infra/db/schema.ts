@@ -16,6 +16,11 @@ export const usersTable = sqliteTable(
     donationScope: text('donation_scope', {enum: ['tips', 'all']})
       .notNull()
       .default('all'),
+    /**
+     * When the one-time offer to turn on auto-% was shown after a tip. Null = never shown.
+     * Set before the offer is sent and cleared again only if it could not be delivered.
+     */
+    donationOfferShownAt: integer('donation_offer_shown_at', {mode: 'timestamp'}),
     /** In-bot monthly auto-donate amount; 0 = disabled. */
     monthlyDonationSats: integer('monthly_donation_sats', {mode: 'number'}).notNull().default(0),
     /** Next due time for monthly donation; null when off. */

@@ -402,6 +402,8 @@ test('wallet selection consumes Cancel from its own prompt', async () => {
 test('a group tip with nwc_tips pays through NWC and leaves the sender LNbits balance alone', async () => {
   await seedUser(e2e, {id: USER_B, username: 'user_b', firstName: 'User B'})
   await connectNwc({nwcTips: true})
+  // This scenario is about the payment rail, not the one-time donation offer.
+  await e2e.container.users.update(USER_A, {donationOfferShownAt: new Date()})
   creditInternal(USER_A, 1000)
   const senderBefore = internalBalanceMsat(USER_A)
   const recipientBefore = internalBalanceMsat(USER_B)

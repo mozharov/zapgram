@@ -1,0 +1,1 @@
+ALTER TABLE `users` ADD `donation_offer_shown_at` integer;

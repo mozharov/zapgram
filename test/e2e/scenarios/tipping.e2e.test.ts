@@ -1,11 +1,12 @@
 import {afterEach, beforeEach, expect, test} from 'bun:test'
-import {tipCommandsTable, usersTable} from '@infra/db/schema.js'
+import {donationsTable, tipCommandsTable, usersTable} from '@infra/db/schema.js'
 import {sendingToUser} from '@modules/tipping/telegram/sending-to-user.js'
 import {staticCallback} from '@telegram/callback-data.js'
 import {expectNoErrors, expectPayoutsExactly} from '../asserts.js'
 import {CHAT_CHANNEL, CHAT_GROUP, OWNER, USER_A, USER_B} from '../fixtures/ids.js'
 import {seedUser} from '../fixtures/seed.js'
 import {
+  groupEphemeralCallback,
   groupEphemeralCommand,
   groupReply,
   groupReplyToChannel,
@@ -850,6 +851,188 @@ test('tips older than 120 seconds are silently rejected', async () => {
   expectNoErrors(e2e.logs)
 })
 
+// --- One-time offer to turn on donations after a tip ---
+
+async function seedOfferSender(
+  opts: {donationPercent?: number; offerShown?: boolean; scope?: 'tips' | 'all'} = {},
+) {
+  await seedUser(e2e, {
+    id: USER_A,
+    username: 'user_a',
+    firstName: 'User A',
+    donationPercent: opts.donationPercent ?? 0,
+    donationScope: opts.scope ?? 'tips',
+    ...(opts.offerShown ? {donationOfferShownAt: new Date()} : {}),
+  })
+  credit(USER_A, STARTING_BALANCE_SATS)
+  await seedUser(e2e, {id: USER_B, username: 'user_b', firstName: 'User B'})
+  e2e.tg.ephemeralReplies = true
+}
+
+function donationOffers(): Record<string, unknown>[] {
+  return e2e.tg.of('sendMessage').filter(call => /Support ZapGram/.test(String(call.text)))
+}
+
+function offerButtons(offer: Record<string, unknown> | undefined): string[] {
+  const markup = offer?.reply_markup as {inline_keyboard: {callback_data: string}[][]} | undefined
+  return (markup?.inline_keyboard ?? []).flat().map(button => button.callback_data)
+}
+
+test('a user with donations off sees the offer once after a tip, and only they see it', async () => {
+  await seedOfferSender()
+  const events = recordPosthog(e2e)
+
+  await e2e.send(groupText('/tip 21 @user_b'))
+
+  const [offer, ...rest] = donationOffers()
+  expect(rest).toEqual([])
+  expect(offer?.chat_id).toBe(CHAT_GROUP)
+  // Addressed to the sender alone: no plain group message carries it.
+  expect(offer?.receiver_user_id).toBe(USER_A)
+  expect(offerButtons(offer)).toEqual([
+    'donation-offer:1',
+    'donation-offer:5',
+    'donation-offer:10',
+    'donation-offer:skip',
+  ])
+  expect(String(offer?.text)).toContain('Only you see this note')
+  // It comes after the confirmation and the recipient's notice.
+  const texts = e2e.tg.of('sendMessage').map(call => String(call.text))
+  expect(texts.findIndex(text => /Support ZapGram/.test(text))).toBe(texts.length - 1)
+  expect((await e2e.container.users.findById(USER_A))?.donationOfferShownAt).toBeInstanceOf(Date)
+  expect(capturesOf(events, 'donation_offer_shown')).toHaveLength(1)
+  expect(capturesOf(events, 'donation_offer_shown')[0]?.properties).toMatchObject({
+    source: 'tip',
+    offered_percents: [1, 5, 10],
+  })
+  expectTipPayouts(1)
+  expectNoErrors(e2e.logs)
+})
+
+test('the offer names what the percent covers: tips only, or tips and invoice payments', async () => {
+  await seedOfferSender({scope: 'tips'})
+  await e2e.send(groupText('/tip 21 @user_b'))
+  expect(String(donationOffers()[0]?.text)).toMatch(/on top of your tips\. It never/)
+})
+
+test('an old user with scope «all» is told the percent also covers invoice payments', async () => {
+  await seedOfferSender({scope: 'all'})
+  await e2e.send(groupText('/tip 21 @user_b'))
+  expect(String(donationOffers()[0]?.text)).toMatch(/your tips and invoice payments\. It never/)
+})
+
+test('the offer is not shown again after a second tip', async () => {
+  await seedOfferSender()
+
+  await e2e.send(groupText('/tip 21 @user_b'))
+  await e2e.send(groupText('/tip 21 @user_b'))
+
+  expect(donationOffers()).toHaveLength(1)
+  expectTipPayouts(2)
+})
+
+test('a user whose donation is already on never sees the offer', async () => {
+  await seedOfferSender({donationPercent: 5})
+  const events = recordPosthog(e2e)
+
+  await e2e.send(groupText('/tip 21 @user_b'))
+
+  expect(donationOffers()).toHaveLength(0)
+  expect(capturesOf(events, 'donation_offer_shown')).toHaveLength(0)
+  expect((await e2e.container.users.findById(USER_A))?.donationOfferShownAt).toBeNull()
+})
+
+test('a refused tip does not use up the offer', async () => {
+  await seedOfferSender()
+
+  await e2e.send(groupText('/tip 5000 @user_b'))
+
+  expect(donationOffers()).toHaveLength(0)
+  expect((await e2e.container.users.findById(USER_A))?.donationOfferShownAt).toBeNull()
+})
+
+test('choosing a percent saves it like /donate, confirms privately and applies to the next tip', async () => {
+  await seedOfferSender()
+  const events = recordPosthog(e2e)
+  await e2e.send(groupText('/tip 21 @user_b'))
+  const ephemeralId = (e2e.tg.lastResult('sendMessage') as {ephemeral_message_id: number})
+    .ephemeral_message_id
+
+  await e2e.send(
+    groupEphemeralCallback('donation-offer:5', {
+      from: {id: USER_A, username: 'user_a'},
+      ephemeralMessageId: ephemeralId,
+    }),
+  )
+
+  expect((await e2e.container.users.findById(USER_A))?.donationPercent).toBe(5)
+  expect(e2e.tg.last('answerCallbackQuery')?.text).toMatch(/Auto % set to 5%/)
+  // The offer is replaced by the short answer, in place and only for its receiver.
+  expect(e2e.tg.last('editEphemeralMessageText')).toMatchObject({
+    chat_id: CHAT_GROUP,
+    receiver_user_id: USER_A,
+    ephemeral_message_id: ephemeralId,
+    reply_markup: {inline_keyboard: []},
+  })
+  expect(capturesOf(events, 'donation_percent_set')[0]?.properties).toMatchObject({
+    donation_percent: 5,
+    previous_donation_percent: 0,
+    source: 'tip_offer',
+  })
+  expect(capturesOf(events, 'donation_offer_answered')[0]?.properties).toMatchObject({
+    answer: 'percent',
+    donation_percent: 5,
+  })
+
+  const donationsBefore = (await e2e.db.select().from(donationsTable)).length
+  await e2e.send(groupText('/tip 100 @user_b'))
+  expect((await e2e.db.select().from(donationsTable)).length).toBe(donationsBefore + 1)
+  expect(donationOffers()).toHaveLength(1)
+  expectNoErrors(e2e.logs)
+})
+
+test('«Not now» closes the offer, keeps donations off and is never asked again', async () => {
+  await seedOfferSender()
+  const events = recordPosthog(e2e)
+  await e2e.send(groupText('/tip 21 @user_b'))
+
+  await e2e.send(
+    groupEphemeralCallback('donation-offer:skip', {from: {id: USER_A, username: 'user_a'}}),
+  )
+
+  const user = await e2e.container.users.findById(USER_A)
+  expect(user?.donationPercent).toBe(0)
+  expect(user?.donationOfferShownAt).toBeInstanceOf(Date)
+  expect(e2e.tg.last('answerCallbackQuery')?.text).toMatch(/Okay, no problem/)
+  expect(capturesOf(events, 'donation_offer_answered')[0]?.properties).toMatchObject({
+    answer: 'not_now',
+  })
+  expect(capturesOf(events, 'donation_percent_set')).toHaveLength(0)
+
+  await e2e.send(groupText('/tip 21 @user_b'))
+  expect(donationOffers()).toHaveLength(1)
+  expectNoErrors(e2e.logs)
+})
+
+test('an offer Telegram would not keep private is deleted and offered again on a later tip', async () => {
+  await seedOfferSender()
+  // Telegram answers with an ordinary message (no ephemeral id): the whole group could read it.
+  e2e.tg.ephemeralReplies = false
+
+  await e2e.send(groupText('/tip 21 @user_b'))
+
+  const offerMessageId = e2e.tg.lastMessageId('sendMessage')
+  expect(donationOffers()).toHaveLength(1)
+  expect(e2e.tg.of('deleteMessage').some(call => Number(call.message_id) === offerMessageId)).toBe(
+    true,
+  )
+  expect((await e2e.container.users.findById(USER_A))?.donationOfferShownAt).toBeNull()
+
+  e2e.tg.ephemeralReplies = true
+  await e2e.send(groupText('/tip 21 @user_b'))
+  expect((await e2e.container.users.findById(USER_A))?.donationOfferShownAt).toBeInstanceOf(Date)
+})
+
 // --- Slow LNbits and repeated commands ---
 
 const SLOW_PAY_MS = 500
@@ -1026,7 +1209,13 @@ function expectTipPayouts(times: number): void {
 // --- Building and checking the world ---
 
 async function seedSender(balanceSats = STARTING_BALANCE_SATS): Promise<void> {
-  await seedUser(e2e, {id: USER_A, username: 'user_a', firstName: 'User A'})
+  // The one-time donation offer has its own scenarios below; the other tips run without it.
+  await seedUser(e2e, {
+    id: USER_A,
+    username: 'user_a',
+    firstName: 'User A',
+    donationOfferShownAt: new Date(),
+  })
   credit(USER_A, balanceSats)
 }
 
