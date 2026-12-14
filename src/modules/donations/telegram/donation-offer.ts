@@ -116,7 +116,10 @@ async function closeOffer(ctx: BotContext, text: string) {
   if (!message || ephemeralId === undefined || !ctx.from) return
   const chatId = message.chat.id
   await ctx.api
-    .editEphemeralMessageText(chatId, ctx.from.id, ephemeralId, text)
+    .editEphemeralMessageText(chatId, ctx.from.id, ephemeralId, text, {
+      // Telegram keeps the old keyboard when none is passed: drop the buttons explicitly.
+      reply_markup: {inline_keyboard: []},
+    })
     .catch(() =>
       ctx.api
         .deleteEphemeralMessage(chatId, ctx.from?.id ?? 0, ephemeralId)

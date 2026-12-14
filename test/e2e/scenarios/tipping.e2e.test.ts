@@ -958,6 +958,7 @@ test('choosing a percent saves it like /donate, confirms privately and applies t
     chat_id: CHAT_GROUP,
     receiver_user_id: USER_A,
     ephemeral_message_id: ephemeralId,
+    reply_markup: {inline_keyboard: []},
   })
   expect(capturesOf(events, 'donation_percent_set')[0]?.properties).toMatchObject({
     donation_percent: 5,

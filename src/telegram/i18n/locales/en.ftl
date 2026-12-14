@@ -344,7 +344,7 @@ settings-donation = ⚡️ <b>Auto % on payments</b>
     .invalid-percent = ⚠️ Enter an integer between 0 and 100.
 
 donation-offer = <b>⚡️ Support ZapGram?</b>
-    Your tip went through. ZapGram is free to use. If you like it, you can add a small voluntary % on top of your tips and invoice payments. It never blocks a payment, and you can change or turn it off any time in /donate.
+    Your tip went through. ZapGram is free to use. If you like it, you can add a small voluntary % on top of your payments. It never blocks a payment, and you can change or turn it off any time in /donate.
 
     Only you see this note, and it is shown once.
     .button-percent = {$percent}%
