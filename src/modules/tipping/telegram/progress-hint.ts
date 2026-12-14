@@ -50,9 +50,9 @@ export function startEphemeralHint(
         if (sent.ephemeral_message_id !== undefined) hint.ephemeralId = sent.ephemeral_message_id
         else if (sent.message_id) hint.messageId = sent.message_id
         else return
-        shown = hint
-        // The command finished while the hint was still being sent.
-        if (stopped) void remove(shown)
+        // The command finished while the hint was still being sent: clean it up here, once.
+        if (stopped) void remove(hint)
+        else shown = hint
       })
       .catch((error: unknown) => ctx.log.debug({error}, 'Could not send the progress hint'))
   }, delayMs)

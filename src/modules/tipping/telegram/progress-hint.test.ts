@@ -52,7 +52,11 @@ test('a hint still being sent when the command finishes is removed once it lands
   expect(deleteEphemeralMessage).not.toHaveBeenCalled()
   land({chat: {id: -100}, ephemeral_message_id: 9, message_id: 0})
   await Bun.sleep(10)
+  // A second stop (the tip stops its hint on two paths) must not delete it again.
+  stop()
+  await Bun.sleep(10)
 
+  expect(deleteEphemeralMessage).toHaveBeenCalledTimes(1)
   expect(deleteEphemeralMessage).toHaveBeenCalledWith(-100, 42, 9)
 })
 
