@@ -7,6 +7,7 @@ import type {Filter} from '@grammyjs/conversations/out/deps.node.js'
 import type {User} from '@infra/db/types.js'
 import {notifySatsReceived} from '@modules/tipping/notify-sats-received.js'
 import {createStepTimer, type StepTimer} from '@modules/tipping/step-timer.js'
+import {startEphemeralHint} from '@modules/tipping/telegram/progress-hint.js'
 import {matchTipRequest, type TipRequest} from '@modules/tipping/telegram/tip-match.js'
 import {internalTransfer} from '@modules/tipping/transfer.service.js'
 import {getOrCreateUser, getUserByUsername} from '@modules/users/repository.js'
@@ -15,7 +16,7 @@ import {captureBotEvent} from '@telegram/analytics.js'
 import type {BotContext} from '@telegram/context.js'
 import {getUserFromChatCreator} from '@telegram/helpers/chat-creator.js'
 import {deleteMessageSafely} from '@telegram/helpers/delete-message.js'
-import {replyOnlyToSender, replyOnlyToSenderOrDm} from '@telegram/helpers/ephemeral-message.js'
+import {replyOnlyToSenderOrDm} from '@telegram/helpers/ephemeral-message.js'
 import type {ChatTypeContext} from 'grammy'
 import {getRuntime} from '../../../runtime.js'
 
@@ -249,13 +250,14 @@ async function sendTip(
 
 /**
  * Tells the sender the tip is on its way when it is still running after TIP_PROGRESS_HINT_MS.
- * Only the sender sees it. A tip that finishes sooner never shows it. Returns the canceller.
+ * Only the sender sees it, and it is removed when the tip ends. Returns the stop function.
  */
 function scheduleProgressHint(ctx: Context, sats: number): () => void {
-  const timeout = setTimeout(() => {
-    void replyOnlyToSender(ctx, ctx.t('tip.sending', {sats}))
-  }, getRuntime().config.TIP_PROGRESS_HINT_MS)
-  return () => clearTimeout(timeout)
+  return startEphemeralHint(
+    ctx,
+    ctx.t('tip.sending', {sats}),
+    getRuntime().config.TIP_PROGRESS_HINT_MS,
+  )
 }
 
 function tipAnalyticsBase(sats: number, username?: string) {
