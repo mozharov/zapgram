@@ -850,6 +850,171 @@ test('tips older than 120 seconds are silently rejected', async () => {
   expectNoErrors(e2e.logs)
 })
 
+// --- Slow LNbits and repeated commands ---
+
+const SLOW_PAY_MS = 500
+const PROGRESS_HINT_MS = 100
+
+async function slowLnbitsWorld(): Promise<void> {
+  await e2e.dispose()
+  e2e = await createE2E({
+    env: {LOG_LEVEL: 'info', TIP_PROGRESS_HINT_MS: String(PROGRESS_HINT_MS)},
+  })
+  await seedSenderAndRecipient()
+  e2e.ln.state.delayAlways(
+    {method: 'POST', path: '/api/v1/payments', body: body => bodyIsOutgoing(body)},
+    SLOW_PAY_MS,
+  )
+}
+
+function bodyIsOutgoing(body: unknown): boolean {
+  return typeof body === 'object' && body !== null && 'out' in body && body.out === true
+}
+
+function sendingHints(): Record<string, unknown>[] {
+  return e2e.tg.of('sendMessage').filter(payload => /Sending 21 sats/.test(String(payload.text)))
+}
+
+test('a slow LNbits transfer shows the sender at once that the tip is being sent', async () => {
+  await slowLnbitsWorld()
+
+  const tip = e2e.send(groupText('/tip 21 @user_b'))
+  for (let attempt = 0; attempt < 100 && sendingHints().length === 0; attempt++) await Bun.sleep(10)
+
+  // The hint is out while the transfer is still running: nothing has moved, nothing is confirmed.
+  expect(sendingHints()).toHaveLength(1)
+  expect(sendingHints()[0]?.receiver_user_id).toBe(USER_A)
+  expect(walletBalanceMsat(USER_B)).toBe(0)
+  expect(e2e.tg.of('sendMessage').some(call => /sent 21 sats/.test(String(call.text)))).toBe(false)
+
+  await tip
+
+  const texts = e2e.tg.of('sendMessage').map(call => String(call.text))
+  const hintAt = texts.findIndex(text => /Sending 21 sats/.test(text))
+  const confirmedAt = texts.findIndex(text => /sent 21 sats to @user_b/.test(text))
+  expect(hintAt).toBeGreaterThanOrEqual(0)
+  expect(confirmedAt).toBeGreaterThan(hintAt)
+  expectTipPayouts(1)
+  expectNoErrors(e2e.logs)
+})
+
+test('a tip that is not slow never shows the sending hint', async () => {
+  await e2e.dispose()
+  e2e = await createE2E({env: {TIP_PROGRESS_HINT_MS: '1000'}})
+  await seedSenderAndRecipient()
+
+  await e2e.send(groupText('/tip 21 @user_b'))
+  // A hint scheduled and not cancelled would still be pending when it is due.
+  await Bun.sleep(1100)
+
+  expect(sendingHints()).toHaveLength(0)
+  expectTipPayouts(1)
+})
+
+test('step timings of a slow tip show which step stalled', async () => {
+  await slowLnbitsWorld()
+
+  await e2e.send(groupText('/tip 21 @user_b'))
+
+  const timed = e2e.logs.find(log => log.msg === 'Tip timings') as
+    | {timings?: Record<string, number>}
+    | undefined
+  const timings = timed?.timings ?? {}
+  expect(Object.keys(timings)).toEqual(
+    expect.arrayContaining([
+      'resolve_recipient_ms',
+      'sender_wallet_ms',
+      'recipient_wallet_ms',
+      'invoice_ms',
+      'pay_ms',
+      'confirm_ms',
+      'donation_ms',
+      'notify_recipient_ms',
+      'total_ms',
+    ]),
+  )
+  expect(timings.pay_ms).toBeGreaterThanOrEqual(SLOW_PAY_MS - 50)
+  expect(timings.invoice_ms).toBeLessThan(SLOW_PAY_MS)
+  expect(timings.total_ms).toBeGreaterThanOrEqual(timings.pay_ms ?? Number.POSITIVE_INFINITY)
+  expectNoErrors(e2e.logs)
+})
+
+test('the group confirmation does not wait for the recipient notice or its USD rate', async () => {
+  await e2e.dispose()
+  e2e = await createE2E()
+  await seedSenderAndRecipient()
+  e2e.ln.state.delayAlways({method: 'GET', path: '/api/v1/rate/USD'}, SLOW_PAY_MS)
+
+  const tip = e2e.send(groupText('/tip 21 @user_b'))
+  const confirmed = () =>
+    e2e.tg.of('sendMessage').some(call => /sent 21 sats to @user_b/.test(String(call.text)))
+  for (let attempt = 0; attempt < 100 && !confirmed(); attempt++) await Bun.sleep(10)
+
+  // The recipient's notice needs the (slow) rate, so it is still to come when the group is told.
+  expect(confirmed()).toBe(true)
+  expect(receivedNotices(USER_B)).toHaveLength(0)
+
+  await tip
+  expect(receivedNotices(USER_B)).toHaveLength(1)
+  expectTipPayouts(1)
+  expectNoErrors(e2e.logs)
+})
+
+test('a second /tip while the first is still sending is refused and debits nothing', async () => {
+  await slowLnbitsWorld()
+
+  const first = e2e.send(groupText('/tip 21 @user_b'))
+  await Bun.sleep(100)
+  const second = e2e.send(groupText('/tip 21 @user_b'))
+  await Promise.all([first, second])
+
+  expectTipPayouts(1)
+  const refusals = e2e.tg
+    .of('sendMessage')
+    .filter(call => /previous tip is still being sent/.test(String(call.text)))
+  expect(refusals).toHaveLength(1)
+  expect(refusals[0]?.receiver_user_id).toBe(USER_A)
+  expect(receivedNotices(USER_B)).toHaveLength(1)
+  expect(
+    e2e.logs.find(log => log.msg === 'Tip skipped: previous tip of this sender is in flight'),
+  ).toBeDefined()
+  expectNoErrors(e2e.logs)
+})
+
+test('the same sender can tip again once a slow tip is done', async () => {
+  await slowLnbitsWorld()
+
+  const first = e2e.send(groupText('/tip 21 @user_b'))
+  await Bun.sleep(100)
+  await first
+  await e2e.send(groupText('/tip 21 @user_b'))
+
+  expectTipPayouts(2)
+  expect(
+    e2e.tg
+      .of('sendMessage')
+      .filter(call => /previous tip is still being sent/.test(String(call.text))),
+  ).toHaveLength(0)
+  expectNoErrors(e2e.logs)
+})
+
+test('a failed tip releases the sender, so the next one is not refused', async () => {
+  await e2e.dispose()
+  e2e = await createE2E()
+  await seedSenderAndRecipient({senderBalanceSats: 5})
+
+  await e2e.send(groupText('/tip 21 @user_b'))
+  credit(USER_A, 100)
+  await e2e.send(groupText('/tip 21 @user_b'))
+
+  expect(
+    e2e.tg
+      .of('sendMessage')
+      .filter(call => /previous tip is still being sent/.test(String(call.text))),
+  ).toHaveLength(0)
+  expect(walletBalanceMsat(USER_B)).toBe(TIP_SATS * 1000)
+})
+
 function expectTipPayouts(times: number): void {
   expectPayoutsExactly(e2e.ln, {toWallet: '100002 wallet', sats: TIP_SATS, times})
   expectPayoutsExactly(e2e.ln, {toWallet: 'fees wallet', sats: TIP_SATS, times: 0})

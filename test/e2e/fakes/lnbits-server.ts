@@ -48,6 +48,9 @@ export async function startFakeLnbits(opts: {
       if (body !== undefined) recorded.body = body
       requests.push(recorded)
 
+      const delayMs = state.delayFor(request.method, url.pathname, body)
+      if (delayMs > 0) await Bun.sleep(delayMs)
+
       const injectedFailure = state.takeFailure(request.method, url.pathname, body)
       if (injectedFailure) return json(injectedFailure.body, injectedFailure.status)
 

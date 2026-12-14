@@ -106,6 +106,7 @@ import {
   createDmTransferService,
   type DmTransferService,
 } from '@modules/tipping/dm-transfer.service.js'
+import {createTipInFlight, type TipInFlight} from '@modules/tipping/in-flight.js'
 import {notifySatsReceivedOutcome} from '@modules/tipping/notify-sats-received.js'
 import {createTipCommandRepository, type TipCommandRepository} from '@modules/tipping/repository.js'
 import {createUserRepository, type UserRepository} from '@modules/users/repository.js'
@@ -137,6 +138,7 @@ export type AppContainer = {
   notifier: Notifier
   notificationChrome: NotificationChrome
   tipCommands: TipCommandRepository
+  tipInFlight: TipInFlight
   users: UserRepository
   chats: ChatRepository
   subscriptions: SubscriptionRepository
@@ -278,6 +280,7 @@ export async function createContainer(env: NodeJS.ProcessEnv = process.env): Pro
     config.BOT_API_ROOT ? {apiRoot: config.BOT_API_ROOT} : undefined,
   )
   const tipCommands = createTipCommandRepository(db)
+  const tipInFlight = createTipInFlight()
   const users = createUserRepository(db, {
     defaultDonationPercent: config.DONATION_DEFAULT_PERCENT,
     log,
@@ -634,6 +637,7 @@ export async function createContainer(env: NodeJS.ProcessEnv = process.env): Pro
     notifier,
     notificationChrome,
     tipCommands,
+    tipInFlight,
     users,
     chats,
     subscriptions,
