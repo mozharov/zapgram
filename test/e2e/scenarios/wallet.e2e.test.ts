@@ -3,7 +3,7 @@ import {staticCallback} from '@telegram/callback-data.js'
 import {expectNoErrors} from '../asserts.js'
 import {USER_A} from '../fixtures/ids.js'
 import {seedUser} from '../fixtures/seed.js'
-import {privateCallback, privateCommand} from '../fixtures/updates.js'
+import {privateCallback, privateCommand, privatePhotoCaptionCallback} from '../fixtures/updates.js'
 import {createE2E, type E2E} from '../harness.js'
 import {expectDelta} from '../state.js'
 import {scenarioCoverage} from './coverage.js'
@@ -363,3 +363,67 @@ function errorMessages(): string[] {
     .filter(log => log.level === 'error' || log.level === 50)
     .map(log => String(log.msg ?? ''))
 }
+
+// --- The wallet button on a photo (QR invoice) message ---
+
+test('the wallet button on a QR photo sends the wallet as a new message and deletes the photo', async () => {
+  credit(BALANCE_SATS)
+  await e2e.send(privateCommand('/wallet'))
+  const menuId = e2e.tg.lastMessageId('sendRichMessage')
+  const photoId = 777
+  const mark = e2e.tg.calls.length
+
+  await e2e.send(privatePhotoCaptionCallback(staticCallback.wallet, {messageId: photoId}))
+
+  const calls = e2e.tg.calls.slice(mark)
+  expect(calls.map(call => call.method)).not.toContain('editMessageText')
+  const fresh = e2e.tg.lastMessageId('sendRichMessage')
+  expect(fresh).toBeDefined()
+  expect(fresh).not.toBe(menuId)
+  expect(richHtmlOf(e2e.tg.last('sendRichMessage'))).toMatch(/<b>Balance:<\/b> 1\D?234 sats/)
+  const deleted = calls
+    .filter(call => call.method === 'deleteMessage')
+    .map(call => call.payload.message_id)
+  // The previous living menu is superseded by the new one, and the clicked photo goes too.
+  expect(deleted).toContain(menuId)
+  expect(deleted).toContain(photoId)
+  expect(e2e.tg.isDeleted(USER_A, photoId)).toBe(true)
+  expect((await e2e.container.users.findById(USER_A))?.lastMenuMessageId).toBe(fresh)
+  expectNoErrors(e2e.logs)
+})
+
+test('the wallet button on a QR photo older than 48 hours still shows the wallet', async () => {
+  credit(BALANCE_SATS)
+  const photoId = 778
+  e2e.tg.fail('deleteMessage', {
+    error_code: 400,
+    description: "Bad Request: message can't be deleted for everyone",
+  })
+  const mark = e2e.tg.calls.length
+
+  await e2e.send(privatePhotoCaptionCallback(staticCallback.wallet, {messageId: photoId}))
+
+  const calls = e2e.tg.calls.slice(mark)
+  expect(calls.map(call => call.method)).not.toContain('editMessageText')
+  expect(calls.filter(call => call.method === 'sendRichMessage')).toHaveLength(1)
+  expect(calls.find(call => call.method === 'deleteMessage')?.payload.message_id).toBe(photoId)
+  expect(e2e.tg.isDeleted(USER_A, photoId)).toBe(false)
+  expect((await e2e.container.users.findById(USER_A))?.lastMenuMessageId).toBe(
+    e2e.tg.lastMessageId('sendRichMessage'),
+  )
+  expectNoErrors(e2e.logs)
+  expect(e2e.logs.filter(log => log.msg === 'Update failed')).toEqual([])
+})
+
+test('the wallet button on a text message still edits it in place', async () => {
+  credit(BALANCE_SATS)
+  const mark = e2e.tg.calls.length
+
+  await e2e.send(privateCallback(staticCallback.wallet, {messageId: 779}))
+
+  const methods = e2e.tg.calls.slice(mark).map(call => call.method)
+  expect(methods).toContain('editMessageText')
+  expect(methods).not.toContain('sendRichMessage')
+  expect(methods).not.toContain('deleteMessage')
+  expectNoErrors(e2e.logs)
+})
