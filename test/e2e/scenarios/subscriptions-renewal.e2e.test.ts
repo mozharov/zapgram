@@ -15,7 +15,7 @@ import {
   seedSubscriptionPayment,
   seedUser,
 } from '../fixtures/seed.js'
-import {privatePhotoCaptionCallback} from '../fixtures/updates.js'
+import {privateCallback, privatePhotoCaptionCallback} from '../fixtures/updates.js'
 import {createE2E, type E2E} from '../harness.js'
 import {expectDelta, expectLedgerBalanced, snapshot} from '../state.js'
 import {scenarioCoverage} from './coverage.js'
@@ -879,3 +879,40 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
   return value as Record<string, unknown>
 }
+
+// --- An expired renewal payment pressed on its QR photo ---
+
+const GONE_PAYMENT = '00000000-0000-4000-8000-000000000000'
+
+test('paying an expired renewal from its QR photo sends the notice and deletes the photo', async () => {
+  const photoId = 881
+  const mark = e2e.tg.calls.length
+
+  await e2e.send(
+    privatePhotoCaptionCallback(
+      paySubscriptionRoute.build({paymentId: GONE_PAYMENT, from: 'wallet'}),
+      {messageId: photoId},
+    ),
+  )
+
+  const calls = e2e.tg.calls.slice(mark)
+  expect(calls.map(call => call.method)).not.toContain('editMessageText')
+  const notice = calls.find(call => call.method === 'sendMessage')
+  expect(String(notice?.payload.text)).toContain('This subscription invoice has expired.')
+  expect(calls.find(call => call.method === 'deleteMessage')?.payload.message_id).toBe(photoId)
+  expectNoErrors(e2e.logs)
+})
+
+test('paying an expired renewal from a text message still edits it in place', async () => {
+  const mark = e2e.tg.calls.length
+
+  await e2e.send(
+    privateCallback(paySubscriptionRoute.build({paymentId: GONE_PAYMENT, from: 'wallet'})),
+  )
+
+  const calls = e2e.tg.calls.slice(mark)
+  const edit = calls.find(call => call.method === 'editMessageText')
+  expect(String(edit?.payload.text)).toContain('This subscription invoice has expired.')
+  expect(calls.map(call => call.method)).not.toContain('sendMessage')
+  expectNoErrors(e2e.logs)
+})
